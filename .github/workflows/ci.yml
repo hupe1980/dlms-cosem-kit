@@ -170,7 +170,7 @@ jobs:
       - name: arithmetic overflow paths may not increase
         run: |
           set -euo pipefail
-          BASELINE=19
+          BASELINE=18
           CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
             cargo build --release --target thumbv7em-none-eabihf \
             --no-default-features --features "client,server,hdlc,wrapper,p1,suite0,obis-names,sn"

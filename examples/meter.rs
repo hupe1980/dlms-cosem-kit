@@ -229,7 +229,7 @@ fn serve(stream: &mut TcpStream, ciphered: bool) -> Result<(), Box<dyn std::erro
             energy_wh: 12_345_678,
             export_wh: 98_765,
             power_w: 1_193,
-            time: DateTime::from_civil(2026, 9, 6, 12, 0, 0, 120),
+            time: DateTime::from_civil(2026, 9, 6, 12, 0, 0, 120).expect("a real date"),
             breaker_closed: true,
         },
         // Challenges come from the operating system: a predictable one lets a recorded

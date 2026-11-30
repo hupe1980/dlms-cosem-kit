@@ -314,7 +314,7 @@ fn parse_timestamp(s: &str) -> Option<DateTime> {
     // twenty-year life, so the century is not in doubt. It is still an assumption, and
     // it is written here rather than left in an expression.
     let year = 2000u16.checked_add(u16::from(two(0)?))?;
-    let mut dt = DateTime::from_civil(year, two(2)?, two(4)?, two(6)?, two(8)?, two(10)?, 0);
+    let mut dt = DateTime::from_civil(year, two(2)?, two(4)?, two(6)?, two(8)?, two(10)?, 0)?;
     // P1 carries no UTC offset — the flag says which of the local zone's two offsets
     // applied, not what it was — so the deviation is "not specified", which COSEM can
     // say and a fabricated offset cannot be taken back.
@@ -791,5 +791,14 @@ mod tests {
         assert_eq!((summer.year, summer.month, summer.day_of_month), (2023, 7, 4));
         assert!(parse_timestamp("2307041200000").is_none(), "the flag must be S or W");
         assert!(parse_timestamp("23070412000").is_none(), "and the length is fixed");
+    }
+
+    /// 003-checked-clock-and-links/SR-005: digits that name no instant are no timestamp.
+    #[test]
+    fn an_impossible_date_is_no_timestamp() {
+        for raw in ["101309112500W", "100231112500W", "230229000000W", "101209240000W", "101209116000W"] {
+            assert!(parse_timestamp(raw).is_none(), "{raw}");
+        }
+        assert!(parse_timestamp("240229000000W").is_some(), "2024 is a leap year");
     }
 }

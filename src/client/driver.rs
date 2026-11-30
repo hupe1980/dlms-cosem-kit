@@ -26,7 +26,7 @@ use std::io;
 use std::vec;
 use std::vec::Vec;
 
-use crate::acse::{AssociationResult, Diagnostic};
+use crate::acse::{AssociationResult, Diagnostic, ReleaseResponseReason};
 use crate::axdr::{Data, DataBuf, ScaledValue, Unit};
 use crate::codec::{Decode, Encode, Error, ErrorKind, SliceWriter, Writer};
 use crate::obis::Obis;
@@ -126,6 +126,11 @@ pub enum ClientError {
         /// An unfinished or unverified transfer was abandoned. Open a fresh connection.
         reconnect_required: bool,
     },
+    /// The meter answered the release but did not release: its reason.
+    ReleaseRefused(ReleaseResponseReason),
+    /// The association has already ended on this side, after a transfer that had to be
+    /// abandoned. Nothing was sent. Connect again.
+    NotAssociated,
     /// A response of a kind the request cannot have.
     Unexpected,
 }
@@ -157,6 +162,8 @@ impl core::fmt::Display for ClientError {
                 }
                 Ok(())
             }
+            Self::ReleaseRefused(r) => write!(f, "the meter refused the release: {r:?}"),
+            Self::NotAssociated => f.write_str("the association has ended; connect again"),
             Self::Unexpected => f.write_str("a response of the wrong kind"),
         }
     }
@@ -377,6 +384,7 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         &mut self,
         attributes: &[AttributeDescriptor],
     ) -> Result<Vec<Result<DataBuf, DataAccessResult>>, ClientError> {
+        self.ensure_associated()?;
         let items: Vec<_> = attributes
             .iter()
             .map(|d| AttributeDescriptorWithSelection { descriptor: *d, access: None })
@@ -446,6 +454,7 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
     /// # Errors
     /// [`ClientError::Refused`] with the meter's reason; any transport or protocol error.
     pub fn set(&mut self, attribute: AttributeDescriptor, value: &Data<'_>) -> Result<(), ClientError> {
+        self.ensure_associated()?;
         let encoded = encode(value)?;
         let whole = self.session.set_request(attribute, None, *value, &mut self.bufs.request);
         let n = match whole {
@@ -483,6 +492,7 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         method: MethodDescriptor,
         parameter: Option<&Data<'_>>,
     ) -> Result<Option<DataBuf>, ClientError> {
+        self.ensure_associated()?;
         let whole = self.session.action_request(method, parameter.copied(), &mut self.bufs.request);
         let mut blocks = Blocks::new(Vec::new(), self.value_limit);
         let n = match whole {
@@ -505,29 +515,73 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         })
     }
 
-    /// Release the association and close the link, handing the transport back.
+    /// Release the association, close the link and hand the transport back — only once
+    /// the meter has confirmed the release.
     ///
-    /// After a capacity error that requires reconnecting, this only closes the old
-    /// transport. Open a fresh connection for the next association.
+    /// Success means a release response arrived and released: commit what the
+    /// association read on it. The link is closed on every path.
     ///
     /// # Errors
-    /// When the release cannot be sent. A meter that answers it with anything but a
-    /// release response is still released from this end.
+    /// [`ClientError::ReleaseRefused`] with the meter's reason;
+    /// [`ClientError::NotAssociated`] after a transfer that ended the association (use
+    /// [`Client::disconnect`]); [`ClientError::Io`] when the link fails or the meter
+    /// closes it before answering; [`ClientError::Exception`] or a protocol error.
     pub fn release(mut self) -> Result<T, ClientError> {
-        if self.session.state() == super::SessionState::Closed {
-            self.transport.close()?;
-            return Ok(self.transport);
-        }
-        let n = self.session.release_request(&mut self.bufs.request)?;
-        self.transport.send(self.bufs.request.get(..n).unwrap_or(&[]))?;
-        // The meter's answer is a courtesy; what matters is that this end stops.
-        if let Ok(m) = self.transport.recv(&mut self.bufs.frame) {
-            let _ = self
-                .session
-                .handle_response(self.bufs.frame.get(..m).unwrap_or(&[]), &mut self.bufs.response);
-        }
+        let released = self.confirm_release();
+        let closed = self.transport.close();
+        released?;
+        closed?;
+        Ok(self.transport)
+    }
+
+    /// Close the link without releasing the association, handing the transport back.
+    ///
+    /// For a session that has already ended, or a meter that ends associations by
+    /// dropping the link.
+    ///
+    /// ```no_run
+    /// # use dlms_cosem_kit::client::{Client, ClientError, Transport};
+    /// # use dlms_cosem_kit::security::CryptoProvider;
+    /// # use dlms_cosem_kit::xdlms::AttributeDescriptor;
+    /// fn read_once<T: Transport, P: CryptoProvider>(
+    ///     mut meter: Client<T, P>,
+    ///     profile: AttributeDescriptor,
+    /// ) -> Result<T, ClientError> {
+    ///     match meter.get(profile) {
+    ///         // The transfer was abandoned and the association is gone: nothing to release.
+    ///         Err(ClientError::ResponseTooLarge { reconnect_required: true, .. }) => meter.disconnect(),
+    ///         Err(e) => Err(e),
+    ///         Ok(_rows) => meter.release(), // commit `_rows` once this succeeds
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// When closing the link fails.
+    pub fn disconnect(mut self) -> Result<T, ClientError> {
         self.transport.close()?;
         Ok(self.transport)
+    }
+
+    fn confirm_release(&mut self) -> Result<(), ClientError> {
+        self.ensure_associated()?;
+        let n = self.session.release_request(&mut self.bufs.request)?;
+        self.transport.send(self.bufs.request.get(..n).unwrap_or(&[]))?;
+        let m = self.transport.recv(&mut self.bufs.frame)?;
+        let frame = self.bufs.frame.get(..m).ok_or(ClientError::Unexpected)?;
+        match self.session.handle_response(frame, &mut self.bufs.response)? {
+            Response::Released { reason: None | Some(ReleaseResponseReason::Normal) } => Ok(()),
+            Response::Released { reason: Some(reason) } => Err(ClientError::ReleaseRefused(reason)),
+            Response::Exception(e) => Err(ClientError::Exception(e)),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    fn ensure_associated(&self) -> Result<(), ClientError> {
+        if self.session.state() == super::SessionState::Closed {
+            return Err(ClientError::NotAssociated);
+        }
+        Ok(())
     }
 
     /// The invocation counter this client will use next.
@@ -589,6 +643,7 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         whole: impl Fn(&mut W, Data<'_>, &[u8]) -> Result<R, ClientError>,
         reassembled: impl Fn(&W) -> Result<R, ClientError>,
     ) -> Result<R, ClientError> {
+        self.ensure_associated()?;
         let n = self.session.get_request(attribute, access, &mut self.bufs.request)?;
         self.run(n, blocks.limit, |session, response, request, plain| match response {
             Response::Data(value) if blocks.last == 0 => {

@@ -12,8 +12,8 @@ pub use push::{PushDestination, PushSender, check_body_fits};
 pub use store::{AuditEvent, ObjectStore, StoreResult};
 
 use crate::acse::{
-    Aare, Aarq, ApplicationContext, AssociationResult, AuthMechanism, Diagnostic, Referencing, Rlre, Rlrq,
-    UserDiagnostic,
+    Aare, Aarq, ApplicationContext, AssociationResult, AuthMechanism, Diagnostic, Referencing,
+    ReleaseResponseReason, Rlre, Rlrq, UserDiagnostic,
 };
 use crate::axdr::Data;
 use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, SliceWriter, Writer};
@@ -351,10 +351,12 @@ impl<S: ObjectStore, P: CryptoProvider, const N: usize> Server<S, P, N> {
     /// It is started fresh when a *different* system title associates
     /// ([`Server::replay_owner`]).
     pub fn reset(&mut self) {
+        if matches!(self.state, ServerState::Associated | ServerState::AwaitingHlsReply) {
+            self.store.audit(AuditEvent::Abandoned);
+        }
         self.state = ServerState::Idle;
         self.clear_association();
         self.scratch = [0; N];
-        self.store.audit(AuditEvent::Released);
     }
 
     /// Forget everything scoped to one association, keeping what outlives it.
@@ -890,12 +892,14 @@ impl<S: ObjectStore, P: CryptoProvider, const N: usize> Server<S, P, N> {
     }
 
     fn handle_release(&mut self, apdu: &[u8], out: &mut [u8]) -> Result<usize> {
-        let rlrq = Rlrq::from_bytes(apdu)?;
+        // Validated, then answered "normal" whatever reason was given: this server always
+        // releases, and RLRQ and RLRE reasons are different enumerations.
+        Rlrq::from_bytes(apdu)?;
         self.state = ServerState::Closed;
         self.protector.provider_mut().clear_dedicated_key();
         self.protector.set_dedicated(false);
         self.store.audit(AuditEvent::Released);
-        let rlre = Rlre { reason: rlrq.reason, user_information: None };
+        let rlre = Rlre { reason: Some(ReleaseResponseReason::Normal), user_information: None };
         let mut w = SliceWriter::new(out);
         rlre.encode(&mut w)?;
         Ok(w.written())

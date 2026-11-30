@@ -86,7 +86,8 @@ A client that simply drops the connection never sends a release, and a sans-I/O 
 cannot see a closed socket. **A caller reusing a `Server` across connections must call
 `Server::reset`**, or the next client inherits the previous one's dedicated key, negotiated
 conformance and challenge. A new AARQ clears the same things, because a client may
-re-associate on a link it never released.
+re-associate on a link it never released. A reset that ends an association records
+`AuditEvent::Abandoned`, never `Released`.
 
 Two things deliberately survive both, and the asymmetry is the point:
 

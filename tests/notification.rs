@@ -30,7 +30,7 @@ fn push_frame(counter: u32, out: &mut [u8]) -> usize {
     bw.write_bytes(&[0x02, 0x03]).unwrap();
     Data::OctetString(&[1, 0, 1, 8, 0, 255]).encode(&mut bw).unwrap();
     Data::DoubleLongUnsigned(4_242_424).encode(&mut bw).unwrap();
-    Data::DateTime(DateTime::from_civil(2026, 9, 6, 7, 30, 0, 120)).encode(&mut bw).unwrap();
+    Data::DateTime(DateTime::from_civil(2026, 9, 6, 7, 30, 0, 120).unwrap()).encode(&mut bw).unwrap();
     let body_len = bw.written();
     let notification_body = Data::from_bytes_in(&body[..body_len]).unwrap();
 
@@ -354,7 +354,7 @@ fn a_sender_and_a_listener_agree_about_a_pushed_reading() {
     let n = bw.written();
     let value = Data::from_bytes_in(&body[..n]).unwrap();
 
-    let captured = DateTime::from_civil(2026, 9, 6, 8, 0, 0, 120);
+    let captured = DateTime::from_civil(2026, 9, 6, 8, 0, 0, 120).unwrap();
     let mut frame = [0u8; 256];
     let m = sender.notify(Some(captured), &value, &mut frame).unwrap();
 

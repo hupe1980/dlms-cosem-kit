@@ -142,8 +142,11 @@ pub enum AuditEvent {
         /// What the AARE told the client.
         diagnostic: crate::acse::UserDiagnostic,
     },
-    /// An association was released or reset.
+    /// The client released the association.
     Released,
+    /// An association, or one still in its handshake, ended without a release: the
+    /// caller reset the server because the link dropped.
+    Abandoned,
     /// An attribute was read, or refused.
     AttributeRead {
         /// Which class.

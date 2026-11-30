@@ -23,7 +23,8 @@ weight = 80
   information, general signing and V.44 compression return an error.
 - Short-name reads support block transfer. Short-name writes and batched ACTION parameters
   must fit the supported request forms. Specify each class's short-name method offset.
-- The host supplies transport deadlines, HDLC retransmission timing and push scheduling.
+- The host supplies HDLC retransmission timing and push scheduling. Below the blocking
+  drivers it also supplies deadlines; `WrapperTransport::set_deadline` covers TCP.
 
 ## Verification
 

@@ -80,6 +80,13 @@ The caller's output is usable only on success. A completed response that exceeds
 value limit leaves the association usable. An interrupted or unverified transfer sets
 `reconnect_required` on the capacity error and closes the local session.
 
+### End an association
+
+`release` sends a release request and succeeds only on a release response whose reason
+is absent or normal. A refusal is `ReleaseRefused`. A meter that hangs up first is an
+I/O error. After a closed session every call is `NotAssociated` and nothing is sent; use
+`disconnect` to drop the link without a release.
+
 ## Segmentation
 
 | | Cuts up | Bounded by |

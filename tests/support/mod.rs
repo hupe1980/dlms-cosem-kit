@@ -51,7 +51,7 @@ impl Default for TestMeter {
     fn default() -> Self {
         Self {
             energy_wh: 12_345_678,
-            time: DateTime::from_civil(2026, 9, 6, 12, 0, 0, 120),
+            time: DateTime::from_civil(2026, 9, 6, 12, 0, 0, 120).unwrap(),
             breaker_closed: true,
             breaker_operations: 0,
             image: Vec::new(),

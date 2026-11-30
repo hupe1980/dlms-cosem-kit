@@ -211,7 +211,7 @@ fn a_short_name_write_lands_and_a_forbidden_one_is_refused() {
     let mut plain = [0u8; 512];
 
     let clock_time = SHORT_NAMES[1].attribute(2).unwrap();
-    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2031, 3, 4, 5, 6, 7, 60);
+    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2031, 3, 4, 5, 6, 7, 60).unwrap();
     let n = client
         .write_request(
             &[VariableAccess::VariableName(clock_time), VariableAccess::VariableName(energy_value())],
@@ -243,7 +243,7 @@ fn an_unconfirmed_write_produces_no_reply() {
     let mut s = [0u8; 512];
 
     let clock_time = SHORT_NAMES[1].attribute(2).unwrap();
-    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2032, 1, 1, 0, 0, 0, 0);
+    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2032, 1, 1, 0, 0, 0, 0).unwrap();
     let n = client
         .unconfirmed_write_request(
             &[VariableAccess::VariableName(clock_time)],

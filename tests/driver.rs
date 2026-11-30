@@ -124,7 +124,8 @@ impl dlms_cosem_kit::server::ObjectStore for ClockProfile {
                 Data::Unsigned(1).encode(w)?;
                 Data::DoubleLongUnsigned(12_340 + u32::from(minute)).encode(w)?;
                 for second in [0, 2] {
-                    let time = dlms_cosem_kit::axdr::DateTime::from_civil(1970, 1, 1, 0, minute, second, 0);
+                    let time =
+                        dlms_cosem_kit::axdr::DateTime::from_civil(1970, 1, 1, 0, minute, second, 0).unwrap();
                     Data::OctetString(&time.to_bytes()).encode(w)?;
                 }
             }
@@ -172,8 +173,8 @@ fn profile_limits_count_encoded_bytes_across_all_get_forms() {
     let profile = AttributeDescriptor::new(7, LOAD_PROFILE, 2);
     let mut params = [0; 96];
     let range = RangeDescriptor::by_clock(
-        DateTime::from_civil(1970, 1, 1, 0, 0, 0, 0),
-        DateTime::from_civil(1970, 1, 1, 0, 30, 0, 0),
+        DateTime::from_civil(1970, 1, 1, 0, 0, 0, 0).unwrap(),
+        DateTime::from_civil(1970, 1, 1, 0, 30, 0, 0).unwrap(),
     )
     .to_selective_access(&mut params)
     .unwrap();
@@ -270,9 +271,16 @@ fn interrupted_transfers_close_the_local_session_but_refusals_allow_reuse() {
             Err(ClientError::ResponseTooLarge { limit: 5, reconnect_required: true })
         ));
         assert_eq!(meter.session().state(), dlms_cosem_kit::client::SessionState::Closed);
+        // 003-checked-clock-and-links/SR-004: an ended session sends nothing more, and
+        // cannot be "released" — only disconnected.
         let sends = meter.transport_mut().sends;
-        assert!(meter.get(energy).is_err());
-        assert_eq!(meter.release().unwrap().sends, sends);
+        assert!(matches!(meter.get(energy), Err(ClientError::NotAssociated)));
+        assert_eq!(meter.transport_mut().sends, sends);
+        if gbt {
+            assert_eq!(meter.disconnect().unwrap().sends, sends);
+        } else {
+            assert!(matches!(meter.release(), Err(ClientError::NotAssociated)));
+        }
     }
 }
 
@@ -676,4 +684,222 @@ fn the_same_read_runs_over_hdlc() {
     assert_eq!(profile.as_array().unwrap().len(), PROFILE_ROWS);
     assert_eq!(meter.read_scaled(3, ENERGY).unwrap().value, 12_345_678);
     meter.release().unwrap();
+}
+
+// ---- 003: peer-checked, deadline-bounded wrapper links ------------------------------------
+
+/// Accept one connection on loopback and hand it to `script`.
+fn serve_raw(script: impl FnOnce(TcpStream) + Send + 'static) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        script(stream);
+    });
+    addr
+}
+
+/// A header the meter would send to the client, announcing `length` bytes.
+fn reply_header(source: u16, destination: u16, length: u16) -> Vec<u8> {
+    let mut h = vec![0x00, 0x01];
+    for v in [source, destination, length] {
+        h.extend_from_slice(&v.to_be_bytes());
+    }
+    h
+}
+
+/// Send a header that `link` must refuse, then hold the socket open: a refusal that
+/// waited for the body would time out instead of failing.
+fn refused_on_header(
+    header: Vec<u8>,
+    configure: impl FnOnce(WrapperTransport) -> WrapperTransport,
+    buf: usize,
+) {
+    let addr = serve_raw(move |mut s| {
+        s.write_all(&header).unwrap();
+        thread::sleep(Duration::from_secs(2));
+    });
+    let mut link = configure(WrapperTransport::connect(addr, 0x10, 0x01).unwrap());
+    link.set_timeout(Some(Duration::from_secs(1))).unwrap();
+    let started = Instant::now();
+    let e = link.recv(&mut vec![0; buf]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    assert!(started.elapsed() < Duration::from_millis(500), "decided on the header, not after a timeout");
+}
+
+/// 003-checked-clock-and-links/SR-001: a reply from another SAP is refused on its header.
+#[test]
+fn a_reply_from_the_wrong_service_access_point_is_refused_on_its_header() {
+    refused_on_header(reply_header(0x02, 0x10, 5), |l| l, 1024);
+    refused_on_header(reply_header(0x01, 0x11, 5), |l| l, 1024);
+}
+
+/// 003-checked-clock-and-links/SR-002: an announced length above the configured maximum
+/// or the receive buffer is refused before its body.
+#[test]
+fn an_oversized_announcement_is_refused_before_its_body() {
+    refused_on_header(reply_header(0x01, 0x10, 257), |l| l.with_max_apdu(256), 1024);
+    refused_on_header(reply_header(0x01, 0x10, 100), |l| l, 16);
+    refused_on_header(reply_header(0x01, 0x10, 1), |l| l.with_max_apdu(0), 1024);
+}
+
+/// 003-checked-clock-and-links/SR-001: a segmented reply with the right addresses arrives
+/// once, whole.
+#[test]
+fn a_segmented_reply_is_delivered_exactly_once() {
+    let addr = serve_raw(|mut s| {
+        let mut frame = reply_header(0x01, 0x10, 4);
+        frame.extend_from_slice(&[0xC4, 0x01, 0x81, 0x00]);
+        for b in frame {
+            s.write_all(&[b]).unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_secs(1));
+    });
+    let mut link = WrapperTransport::connect(addr, 0x10, 0x01).unwrap();
+    let mut buf = [0u8; 64];
+    let n = link.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], &[0xC4, 0x01, 0x81, 0x00]);
+    link.set_timeout(Some(Duration::from_millis(100))).unwrap();
+    let e = link.recv(&mut buf).unwrap_err();
+    assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{e}");
+}
+
+/// 003-checked-clock-and-links/SR-003: a trickling meter cannot stretch a deadline, though
+/// every byte arrives well within the per-call timeout.
+#[test]
+fn a_trickling_meter_cannot_stretch_the_deadline() {
+    let addr = serve_raw(|mut s| {
+        let mut frame = reply_header(0x01, 0x10, 100);
+        frame.extend_from_slice(&[0; 100]);
+        for b in frame {
+            if s.write_all(&[b]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let mut link = WrapperTransport::connect(addr, 0x10, 0x01).unwrap();
+    let started = Instant::now();
+    link.set_deadline(Some(started + Duration::from_millis(300)));
+    let e = link.recv(&mut [0u8; 256]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+}
+
+/// 003-checked-clock-and-links/SR-003: a deadline already past fails before any I/O.
+#[test]
+fn a_passed_deadline_fails_before_any_io() {
+    let addr = serve_raw(|mut s| {
+        let mut buf = [0u8; 16];
+        assert_eq!(s.read(&mut buf).unwrap(), 0, "nothing may be sent");
+    });
+    let mut link = WrapperTransport::connect(addr, 0x10, 0x01).unwrap();
+    link.set_deadline(Some(Instant::now()));
+    assert_eq!(link.send(&[0x62, 0x00]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(link.recv(&mut [0u8; 16]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    link.set_deadline(None);
+    link.close().unwrap();
+}
+
+/// A meter that hangs up first leaves a link that still closes cleanly (macOS reports
+/// ENOTCONN from shutdown).
+#[test]
+fn closing_after_the_meter_hung_up_succeeds() {
+    let addr = serve_raw(drop);
+    let mut link = WrapperTransport::connect(addr, 0x10, 0x01).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(link.recv(&mut [0u8; 16]).is_err());
+    link.close().unwrap();
+}
+
+// ---- 003: a release the caller can commit on ----------------------------------------------
+
+/// The in-memory meter, except that a release request gets `answer` — or, with `None`, a
+/// closed link.
+struct ReleaseScript {
+    meter: InMemory,
+    answer: Option<Vec<u8>>,
+    releasing: bool,
+    closed: bool,
+}
+
+impl Transport for ReleaseScript {
+    fn send(&mut self, apdu: &[u8]) -> io::Result<()> {
+        if apdu.first() == Some(&0x62) {
+            self.releasing = true;
+            return Ok(());
+        }
+        self.meter.send(apdu)
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.releasing {
+            return self.meter.recv(buf);
+        }
+        let answer =
+            self.answer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))?;
+        buf[..answer.len()].copy_from_slice(answer);
+        Ok(answer.len())
+    }
+    fn close(&mut self) -> io::Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+fn release_with(answer: Option<&[u8]>) -> (Result<(), ClientError>, bool) {
+    let mut script = ReleaseScript {
+        meter: InMemory { server: hls_meter(GAK), queue: VecDeque::new() },
+        answer: answer.map(<[u8]>::to_vec),
+        releasing: false,
+        closed: false,
+    };
+    let meter: Client<_, _> = Client::connect(
+        &mut script,
+        hls_config(0),
+        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
+    )
+    .unwrap();
+    let result = meter.release().map(drop);
+    (result, script.closed)
+}
+
+/// 003-checked-clock-and-links/SR-004: only a release response that releases is success,
+/// and the link is closed whatever happened.
+#[test]
+fn release_succeeds_only_when_the_meter_confirms_it() {
+    let (r, closed) = release_with(Some(&[0x63, 0x03, 0x80, 0x01, 0x00]));
+    assert!(r.is_ok() && closed, "{r:?}");
+    let (r, closed) = release_with(Some(&[0x63, 0x00]));
+    assert!(r.is_ok() && closed, "no reason means released: {r:?}");
+    let (r, closed) = release_with(Some(&[0x63, 0x03, 0x80, 0x01, 0x01]));
+    assert!(
+        matches!(
+            r,
+            Err(ClientError::ReleaseRefused(dlms_cosem_kit::acse::ReleaseResponseReason::NotFinished))
+        ),
+        "{r:?}"
+    );
+    assert!(closed);
+    let (r, closed) = release_with(None);
+    assert!(matches!(&r, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof), "{r:?}");
+    assert!(closed);
+    let (r, _) = release_with(Some(&[0xC4, 0x01, 0x81, 0x00]));
+    assert!(matches!(r, Err(ClientError::Protocol(_) | ClientError::Unexpected)), "{r:?}");
+}
+
+/// 003-checked-clock-and-links/SR-004: a meter closing its socket instead of answering the
+/// release is not a confirmed release.
+#[test]
+fn a_meter_hanging_up_instead_of_answering_the_release_is_an_error() {
+    // Association takes two replies (AARE, HLS result); then the meter hangs up.
+    let addr = serve_wrapper(hls_meter(GAK), 64, Some(2));
+    let link = WrapperTransport::connect(addr, 0x10, 0x01).unwrap();
+    let meter: Client<_, _> = Client::connect(
+        link,
+        hls_config(0),
+        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
+    )
+    .unwrap();
+    assert!(matches!(meter.release(), Err(ClientError::Io(_))));
 }

@@ -321,8 +321,8 @@ mod tests {
 
     #[test]
     fn a_range_descriptor_selects_by_clock() {
-        let from = DateTime::from_civil(2025, 1, 1, 0, 0, 0, 60);
-        let to = DateTime::from_civil(2025, 1, 2, 0, 0, 0, 60);
+        let from = DateTime::from_civil(2025, 1, 1, 0, 0, 0, 60).unwrap();
+        let to = DateTime::from_civil(2025, 1, 2, 0, 0, 0, 60).unwrap();
         let mut buf = [0u8; 64];
         let sa = RangeDescriptor::by_clock(from, to).to_selective_access(&mut buf).unwrap();
         assert_eq!(sa.selector, 1);

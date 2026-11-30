@@ -504,6 +504,46 @@ impl<'a> Decode<'a> for Aare<'a> {
     }
 }
 
+/// The server's answer to a release request.
+///
+/// Values from ISO/IEC 8650-1 `Release-response-reason`, which Gurux agrees with; the
+/// Green Book excerpt on disk does not print them (derived).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseResponseReason {
+    /// The association is released.
+    Normal,
+    /// The server is not finished and refuses the release.
+    NotFinished,
+    /// The server is not saying.
+    UserDefined,
+    /// A value this crate does not know.
+    Other(u8),
+}
+
+impl ReleaseResponseReason {
+    /// From the wire value.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Normal,
+            1 => Self::NotFinished,
+            30 => Self::UserDefined,
+            other => Self::Other(other),
+        }
+    }
+
+    /// The wire value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::NotFinished => 1,
+            Self::UserDefined => 30,
+            Self::Other(v) => v,
+        }
+    }
+}
+
 /// The client asks to release the association.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rlrq<'a> {
@@ -517,14 +557,14 @@ pub struct Rlrq<'a> {
 /// The server confirms the release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rlre<'a> {
-    /// Why, when given.
-    pub reason: Option<ReleaseReason>,
+    /// Whether it is released, when given. Absent means released.
+    pub reason: Option<ReleaseResponseReason>,
     /// A ciphered InitiateResponse, when the profile requires it.
     pub user_information: Option<&'a [u8]>,
 }
 
 macro_rules! release_codec {
-    ($ty:ident, $tag:literal) => {
+    ($ty:ident, $tag:literal, $reason:ident) => {
         impl Encode for $ty<'_> {
             fn encode(&self, w: &mut dyn Writer) -> Result<()> {
                 write_constructed(w, $tag, |w| {
@@ -549,7 +589,7 @@ macro_rules! release_codec {
                 for tlv in iter_tlv(outer.value, outer.offset) {
                     let tlv = tlv?;
                     match tlv.context_number() {
-                        Some(0) => out.reason = Some(ReleaseReason::from_u8(tlv.as_u8()?)),
+                        Some(0) => out.reason = Some($reason::from_u8(tlv.as_u8()?)),
                         Some(30) => out.user_information = Some(inner_octets(&tlv, 0x04)?),
                         _ => {}
                     }
@@ -560,8 +600,8 @@ macro_rules! release_codec {
     };
 }
 
-release_codec!(Rlrq, 0x62);
-release_codec!(Rlre, 0x63);
+release_codec!(Rlrq, 0x62, ReleaseReason);
+release_codec!(Rlre, 0x63, ReleaseResponseReason);
 
 /// `2.16.756.5.8.<branch>.<arc>` as BER contents.
 fn oid(branch: u8, arc: u8) -> [u8; 7] {
@@ -730,10 +770,11 @@ mod tests {
         assert_eq!(w.as_slice(), [0x62, 0x03, 0x80, 0x01, 0x00]);
         assert_eq!(Rlrq::from_bytes(w.as_slice()).unwrap(), rlrq);
 
-        let rlre = Rlre { reason: Some(ReleaseReason::Normal), user_information: None };
+        let rlre = Rlre { reason: Some(ReleaseResponseReason::NotFinished), user_information: None };
         let mut w = SliceWriter::new(&mut buf);
         rlre.encode(&mut w).unwrap();
-        assert_eq!(w.as_slice(), [0x63, 0x03, 0x80, 0x01, 0x00]);
+        assert_eq!(w.as_slice(), [0x63, 0x03, 0x80, 0x01, 0x01]);
+        assert_eq!(Rlre::from_bytes(w.as_slice()).unwrap(), rlre);
     }
 
     /// The bit string is `[unused-bits, content…]` and `authentication` is the top bit

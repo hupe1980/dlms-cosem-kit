@@ -13,13 +13,14 @@ with caller-provided buffers. The blocking client drives TCP wrapper and HDLC co
 
 ```toml
 [dependencies]
-dlms-cosem-kit = "0.3"
+dlms-cosem-kit = "0.4"
 ```
 
 ## Read a profile
 
 Pass an associated client and the capture-column count for the selection. The returned
-value borrows `storage`. Use `Some(selector)` to read a clock range or entry range.
+value borrows `storage`. Use `Some(selector)` to read a clock range or entry range;
+`DateTime::from_unix_seconds` builds the range ends.
 
 ```rust
 use dlms_cosem_kit::client::{Client, ClientError, Transport};
@@ -48,6 +49,10 @@ The client accepts up to 64 KiB of encoded result data by default. Set the clien
 with `with_response_capacity`. A smaller output slice sets the limit for that GET.
 `ResponseTooLarge` indicates whether to reconnect. For owned values use `get` or
 `get_selected`.
+
+`release` succeeds only when the meter confirms the release, so commit staged readings on
+it. `WrapperTransport` checks reply ports and lengths on the header, and `set_deadline`
+bounds a whole association.
 
 ## Features
 

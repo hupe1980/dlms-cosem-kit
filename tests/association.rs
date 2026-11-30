@@ -302,7 +302,7 @@ fn a_ciphered_hls_association_reads_writes_and_invokes() {
     }
 
     // Write the clock.
-    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2026, 12, 24, 18, 30, 0, 60);
+    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2026, 12, 24, 18, 30, 0, 60).unwrap();
     let n = client
         .set_request(AttributeDescriptor::new(8, CLOCK, 2), None, Data::DateTime(new_time), &mut c)
         .unwrap();
@@ -635,7 +635,10 @@ fn a_release_closes_both_ends() {
     let mut plain = [0u8; 512];
     let n = client.release_request(&mut c).unwrap();
     let m = server.handle(&c[..n], &mut s).unwrap();
-    assert_eq!(client.handle_response(&s[..m], &mut plain).unwrap(), Response::Released);
+    assert_eq!(
+        client.handle_response(&s[..m], &mut plain).unwrap(),
+        Response::Released { reason: Some(dlms_cosem_kit::acse::ReleaseResponseReason::Normal) }
+    );
     assert_eq!(client.state(), SessionState::Closed);
     assert_eq!(server.state(), ServerState::Closed);
 }
@@ -712,6 +715,11 @@ fn resetting_a_server_forgets_the_association_but_not_the_counter() {
     server.reset();
 
     assert_eq!(server.state(), ServerState::Idle);
+    assert_eq!(
+        server.store().trail.last(),
+        Some(&dlms_cosem_kit::server::AuditEvent::Abandoned),
+        "not a release"
+    );
     assert_eq!(
         server.invocation_counter(),
         counter_before,
@@ -1395,6 +1403,11 @@ fn the_audit_trail_records_refusals_as_well_as_successes() {
     let n = client.release_request(&mut c).unwrap();
     server.handle(&c[..n], &mut s).unwrap();
     assert_eq!(server.store().trail.last(), Some(&AuditEvent::Released));
+
+    // A reset after a release records nothing more: nothing was abandoned.
+    let recorded = server.store().trail.len();
+    server.reset();
+    assert_eq!(server.store().trail.len(), recorded);
 }
 
 /// A refused association is recorded too, with the diagnostic the client was given.
@@ -1622,8 +1635,8 @@ fn an_unsupported_selector_is_refused_rather_than_ignored() {
     let mut params = [0u8; 96];
 
     // Selector 1 — a range by clock — which this meter's profile does not implement.
-    let from = dlms_cosem_kit::axdr::DateTime::from_civil(2026, 9, 1, 0, 0, 0, 120);
-    let to = dlms_cosem_kit::axdr::DateTime::from_civil(2026, 9, 2, 0, 0, 0, 120);
+    let from = dlms_cosem_kit::axdr::DateTime::from_civil(2026, 9, 1, 0, 0, 0, 120).unwrap();
+    let to = dlms_cosem_kit::axdr::DateTime::from_civil(2026, 9, 2, 0, 0, 0, 120).unwrap();
     let access =
         dlms_cosem_kit::cosem::RangeDescriptor::by_clock(from, to).to_selective_access(&mut params).unwrap();
     assert_eq!(access.selector, 1);
@@ -1854,7 +1867,7 @@ fn a_batched_write_answers_one_result_per_attribute() {
         // Not writable: the register is read-only.
         AttributeDescriptorWithSelection { descriptor: AttributeDescriptor::new(3, ENERGY, 2), access: None },
     ];
-    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2027, 1, 2, 3, 4, 5, 60);
+    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2027, 1, 2, 3, 4, 5, 60).unwrap();
     let values = [Data::DateTime(new_time), Data::DoubleLongUnsigned(1)];
 
     let mut c = [0u8; 512];
@@ -1880,7 +1893,7 @@ fn one_access_exchange_reads_writes_and_invokes() {
     let (mut client, mut server) = plain_pair();
     assert_eq!(associate(&mut client, &mut server), AssociationStep::Established);
 
-    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2027, 3, 4, 5, 6, 7, 60);
+    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2027, 3, 4, 5, 6, 7, 60).unwrap();
     let items = [
         AccessItem::Get { descriptor: AttributeDescriptor::new(3, ENERGY, 2), access: None },
         AccessItem::Set {
@@ -2223,7 +2236,7 @@ fn a_batched_write_larger_than_the_pdu_size_completes_over_block_transfer() {
     let (mut client, mut server) = small_pdu_pair();
     assert_eq!(associate(&mut client, &mut server), AssociationStep::Established);
 
-    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2027, 5, 6, 7, 8, 9, 60);
+    let new_time = dlms_cosem_kit::axdr::DateTime::from_civil(2027, 5, 6, 7, 8, 9, 60).unwrap();
     let big: Vec<u8> = (0..900).map(|i| (i % 251) as u8).collect();
     let items = [
         AttributeDescriptorWithSelection { descriptor: AttributeDescriptor::new(8, CLOCK, 2), access: None },

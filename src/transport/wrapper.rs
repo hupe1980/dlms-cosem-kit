@@ -103,41 +103,88 @@ impl<'a> Decode<'a> for Wpdu<'a> {
 ///
 /// Holds no buffer of its own: the caller keeps the bytes and is told how many were
 /// consumed, which is what lets the same code serve a `Vec` on a head-end and a fixed
-/// array in firmware.
-#[derive(Debug, Default, Clone, Copy)]
+/// array in firmware. Everything a header announces is checked on its eight bytes,
+/// before the caller waits for or buffers the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamReassembler {
     max_apdu: u16,
+    peer: Option<(u16, u16)>,
 }
 
 impl StreamReassembler {
     /// A reassembler that refuses any PDU claiming more than `max_apdu` bytes.
     ///
-    /// The bound matters: the length field is attacker-controlled, and a peer that
-    /// announces 65 535 bytes must not be able to make the caller hold that much before
-    /// anything has been authenticated.
+    /// The length field is attacker-controlled: a peer that announces 65 535 bytes must
+    /// not make the caller hold that much before anything is authenticated. 0 admits
+    /// only empty APDUs.
     #[must_use]
     pub const fn new(max_apdu: u16) -> Self {
-        Self { max_apdu }
+        Self { max_apdu, peer: None }
+    }
+
+    /// Also refuse a PDU whose service access points are not `source` → `destination`.
+    ///
+    /// A client expects the meter's replies: `source` is the logical device's port and
+    /// `destination` its own.
+    ///
+    /// ```
+    /// # use dlms_cosem_kit::transport::wrapper::StreamReassembler;
+    /// let r = StreamReassembler::new(1024).with_peer(0x0001, 0x0010);
+    /// // A reply from logical device 2: refused on the header alone.
+    /// assert!(r.next_pdu(&[0x00, 0x01, 0x00, 0x02, 0x00, 0x10, 0x00, 0x05]).is_err());
+    /// ```
+    #[must_use]
+    pub const fn with_peer(self, source: u16, destination: u16) -> Self {
+        Self { peer: Some((source, destination)), ..self }
+    }
+
+    /// The header at the front of `buf`, once its eight bytes are there and pass every
+    /// check. The body need not have arrived.
+    ///
+    /// ```
+    /// # use dlms_cosem_kit::transport::wrapper::StreamReassembler;
+    /// let r = StreamReassembler::new(256);
+    /// let header = r.header(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x00, 0x20]).unwrap().unwrap();
+    /// assert_eq!(header.length, 32); // read exactly 32 more bytes
+    /// assert!(r.header(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x01, 0x01]).is_err()); // 257
+    /// ```
+    ///
+    /// # Errors
+    /// As [`StreamReassembler::next_pdu`].
+    pub fn header(&self, buf: &[u8]) -> Result<Option<Header>> {
+        if buf.len() < Header::LEN {
+            return Ok(None);
+        }
+        let header = Header::decode(&mut Reader::new(buf))?;
+        if let Some((source, destination)) = self.peer {
+            if header.source != source {
+                return Err(Error::new(ErrorKind::InvalidValue, 2));
+            }
+            if header.destination != destination {
+                return Err(Error::new(ErrorKind::InvalidValue, 4));
+            }
+        }
+        if header.length > self.max_apdu {
+            return Err(Error::new(ErrorKind::InvalidLength, 6));
+        }
+        Ok(Some(header))
     }
 
     /// The next complete PDU in `buf`, and how many bytes it used.
     ///
     /// # Errors
-    /// [`ErrorKind::InvalidValue`] for a bad version, [`ErrorKind::InvalidLength`] when
-    /// the announced length exceeds the configured maximum.
+    /// [`ErrorKind::InvalidValue`] for a bad version (offset 0) or, with
+    /// [`with_peer`](Self::with_peer), the wrong source (offset 2) or destination (offset
+    /// 4); [`ErrorKind::InvalidLength`] when the announced length exceeds the maximum.
     pub fn next_pdu<'b>(&self, buf: &'b [u8]) -> Result<Option<(Wpdu<'b>, usize)>> {
-        if buf.len() < Header::LEN {
+        let Some(header) = self.header(buf)? else {
             return Ok(None);
-        }
-        let header = Header::decode(&mut Reader::new(buf))?;
-        if self.max_apdu != 0 && header.length > self.max_apdu {
-            return Err(Error::new(ErrorKind::InvalidLength, 6));
-        }
+        };
         let total = Header::LEN + usize::from(header.length);
-        if buf.len() < total {
-            return Ok(None);
+        match buf.get(Header::LEN..total) {
+            Some(apdu) => Ok(Some((Wpdu { header, apdu }, total))),
+            None => Ok(None),
         }
-        Ok(Some((Wpdu { header, apdu: &buf[Header::LEN..total] }, total)))
     }
 }
 
@@ -185,6 +232,34 @@ mod tests {
         let r = StreamReassembler::new(256);
         let header = [0x00, 0x01, 0x00, 0x10, 0x00, 0x01, 0xFF, 0xFF];
         assert_eq!(r.next_pdu(&header).unwrap_err().kind, ErrorKind::InvalidLength);
+    }
+
+    /// 003-checked-clock-and-links/SR-001
+    #[test]
+    fn a_reply_from_the_wrong_peer_is_refused_on_its_header() {
+        let r = StreamReassembler::new(1024).with_peer(0x0001, 0x0010);
+        let good = [0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x00, 0x03];
+        assert_eq!(r.header(&good).unwrap(), Some(Header::new(0x0001, 0x0010, 3)));
+        assert_eq!(r.next_pdu(&good).unwrap(), None, "the body is still missing");
+        let wrong_source = [0x00, 0x01, 0x00, 0x02, 0x00, 0x10, 0x00, 0x03];
+        let e = r.next_pdu(&wrong_source).unwrap_err();
+        assert_eq!((e.kind, e.offset), (ErrorKind::InvalidValue, 2));
+        let wrong_destination = [0x00, 0x01, 0x00, 0x01, 0x00, 0x11, 0x00, 0x03];
+        let e = r.next_pdu(&wrong_destination).unwrap_err();
+        assert_eq!((e.kind, e.offset), (ErrorKind::InvalidValue, 4));
+        // Without a peer any addresses pass.
+        assert!(StreamReassembler::new(1024).header(&wrong_source).unwrap().is_some());
+    }
+
+    /// 003-checked-clock-and-links/SR-002
+    #[test]
+    fn a_zero_maximum_admits_only_empty_apdus() {
+        let r = StreamReassembler::new(0);
+        assert!(r.next_pdu(&[0x00, 0x01, 0, 0x10, 0, 1, 0, 0]).unwrap().is_some());
+        assert_eq!(
+            r.next_pdu(&[0x00, 0x01, 0, 0x10, 0, 1, 0, 1]).unwrap_err().kind,
+            ErrorKind::InvalidLength
+        );
     }
 
     #[test]

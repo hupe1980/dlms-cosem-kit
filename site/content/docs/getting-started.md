@@ -8,7 +8,7 @@ weight = 10
 
 ```toml
 [dependencies]
-dlms-cosem-kit = "0.3"
+dlms-cosem-kit = "0.4"
 ```
 
 The default features include the blocking client, server, HDLC, TCP wrapper, P1,
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut meter: Client<_, _> =
         Client::connect(link, ClientConfig::default(), RustCryptoProvider::os(KeyRing::default()))?;
     println!("{}", meter.read_scaled(3, ACTIVE_ENERGY_IMPORT_TOTAL)?);
-    meter.release()?;
+    meter.release()?; // Ok once the meter confirmed it
     Ok(())
 }
 ```

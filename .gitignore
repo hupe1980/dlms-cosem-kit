@@ -54,3 +54,6 @@ CONCEPT.md
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/coverage/
+
+# Bug reports and feature requests for external tools, kept until they are resolved.
+/FEEDBACK_*.md

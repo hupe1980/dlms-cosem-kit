@@ -9,5 +9,5 @@ let mut storage = [0u8; 4096];
 let buffer = AttributeDescriptor::new(7, LOAD_PROFILE, 2);
 let value = meter.get_into(buffer, None, &mut storage)?;
 println!("{} rows", ProfileBuffer::new(&value)?.len());
-meter.release()?;
+meter.release()?; // Ok once the meter confirmed it
 ```

@@ -75,5 +75,15 @@
     Not affiliated with the DLMS User Association. “DLMS” and “COSEM” are its marks.
   </p>
 </footer>
+<script>
+// Rust snippets are doc-tested, and rustdoc hides lines starting with "# ". Do the same.
+document.querySelectorAll('code[data-lang^="rust"] .giallo-l').forEach((line) => {
+  const text = line.textContent;
+  if (text === '#' || text.startsWith('# ')) {
+    if (line.nextSibling && line.nextSibling.nodeType === Node.TEXT_NODE) line.nextSibling.remove();
+    line.remove();
+  }
+});
+</script>
 </body>
 </html>

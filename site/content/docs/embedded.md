@@ -8,7 +8,7 @@ weight = 60
 
 ```toml
 [dependencies]
-dlms-cosem-kit = { version = "0.3", default-features = false, features = [
+dlms-cosem-kit = { version = "0.4", default-features = false, features = [
     "client", "hdlc", "suite0",
 ] }
 ```

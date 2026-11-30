@@ -81,6 +81,22 @@ Over TCP the layer reassembles from a stream, because an APDU may arrive in thre
 and two APDUs may arrive in one. Over UDP one datagram is one wrapper PDU. Reassembly is
 bounded by a limit you set at construction, which is the only thing standing between a
 head-end and a peer that announces a very large length and then stops sending.
+`StreamReassembler::with_peer` also refuses the wrong ports. Both checks run on the
+eight header bytes, before the body is awaited.
+
+`WrapperTransport` applies both checks to every reply: it must come from the server port
+to the client port and fit `with_max_apdu` and the receive buffer. The timeout restarts with
+every byte. `set_deadline` bounds the whole exchange, so a meter sending one byte at a
+time cannot stretch it.
+
+```rust,no_run
+use std::time::{Duration, Instant};
+use dlms_cosem_kit::transport::WrapperTransport;
+
+let mut link = WrapperTransport::connect("10.0.0.5:4059", 0x10, 0x01)?.with_max_apdu(2048);
+link.set_deadline(Some(Instant::now() + Duration::from_secs(20)));
+# Ok::<(), std::io::Error>(())
+```
 
 ## P1 — the customer interface
 

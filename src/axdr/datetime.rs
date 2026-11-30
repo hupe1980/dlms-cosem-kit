@@ -179,7 +179,7 @@ impl DateTime {
         if self.hour > 23 || self.minute > 59 || self.second > 59 {
             return None;
         }
-        let days = days_from_civil(i32::from(self.year), self.month, self.day_of_month);
+        let days = days_from_civil(self.year, self.month, self.day_of_month);
         let secs = i64::from(days) * 86_400
             + i64::from(self.hour) * 3600
             + i64::from(self.minute) * 60
@@ -187,9 +187,20 @@ impl DateTime {
         Some(secs - i64::from(offset) * 60)
     }
 
-    /// Build a complete timestamp from civil fields and an offset in minutes.
+    /// A complete timestamp from civil fields and an offset from UTC in minutes.
+    ///
+    /// `None` for anything that names no instant: a wildcard year, 31 February, 24:00, a
+    /// leap second, or an offset of `i16::MIN`, whose deviation would collide with
+    /// [`DEVIATION_NOT_SPECIFIED`]. Hundredths are 0 and the status is 0 (valid).
+    ///
+    /// ```
+    /// # use dlms_cosem_kit::axdr::DateTime;
+    /// let dt = DateTime::from_civil(2025, 1, 15, 12, 0, 0, 60).unwrap();
+    /// assert_eq!(dt.to_unix_seconds(), Some(1_736_938_800));
+    /// assert!(DateTime::from_civil(2025, 2, 29, 0, 0, 0, 0).is_none());
+    /// ```
     #[must_use]
-    pub fn from_civil(
+    pub const fn from_civil(
         year: u16,
         month: u8,
         day: u8,
@@ -197,20 +208,74 @@ impl DateTime {
         minute: u8,
         second: u8,
         utc_offset_minutes: i16,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        if year == 0xFFFF
+            || month == 0
+            || day == 0
+            || day > days_in_month(year, month)
+            || hour > 23
+            || minute > 59
+            || second > 59
+            || utc_offset_minutes == i16::MIN
+        {
+            return None;
+        }
+        Some(Self {
             year,
             month,
             day_of_month: day,
-            day_of_week: day_of_week(i32::from(year), month, day),
+            day_of_week: day_of_week(year, month, day),
             hour,
             minute,
             second,
-            hundredths: 0xFF,
+            hundredths: 0,
             deviation: -utc_offset_minutes,
             status: ClockStatus(0),
-        }
+        })
     }
+
+    /// The UTC timestamp `secs` seconds after the Unix epoch: deviation 0, hundredths 0,
+    /// status 0, weekday filled in.
+    ///
+    /// `None` outside the years the field can carry: 0000-01-01T00:00:00Z
+    /// ([`Self::MIN_UNIX_SECONDS`]) to 65534-12-31T23:59:59Z ([`Self::MAX_UNIX_SECONDS`]).
+    /// Year 65535 is the wildcard.
+    ///
+    /// ```
+    /// # use dlms_cosem_kit::axdr::DateTime;
+    /// let dt = DateTime::from_unix_seconds(1_709_164_800).unwrap();
+    /// assert_eq!((dt.year, dt.month, dt.day_of_month, dt.day_of_week), (2024, 2, 29, 4));
+    /// assert_eq!(dt.to_unix_seconds(), Some(1_709_164_800));
+    /// ```
+    #[must_use]
+    pub const fn from_unix_seconds(secs: i64) -> Option<Self> {
+        if secs < Self::MIN_UNIX_SECONDS || secs > Self::MAX_UNIX_SECONDS {
+            return None;
+        }
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        // In range: |days| < 2^25, so the narrowing below is exact.
+        let (year, month, day) = civil_from_days(days as i32);
+        let year = year as u16;
+        Some(Self {
+            year,
+            month,
+            day_of_month: day,
+            day_of_week: day_of_week(year, month, day),
+            hour: (rem / 3600) as u8,
+            minute: (rem / 60 % 60) as u8,
+            second: (rem % 60) as u8,
+            hundredths: 0,
+            deviation: 0,
+            status: ClockStatus(0),
+        })
+    }
+
+    /// 0000-01-01T00:00:00Z, the earliest instant [`Self::from_unix_seconds`] accepts.
+    pub const MIN_UNIX_SECONDS: i64 = -62_167_219_200;
+
+    /// 65534-12-31T23:59:59Z, the latest instant [`Self::from_unix_seconds`] accepts.
+    pub const MAX_UNIX_SECONDS: i64 = 2_005_917_609_599;
 }
 
 /// The value of the deviation field that means "not specified".
@@ -355,10 +420,12 @@ const fn days_in_month(year: u16, month: u8) -> u8 {
 }
 
 /// Days from 1970-01-01 to a civil date, by Howard Hinnant's algorithm.
-const fn days_from_civil(y: i32, m: u8, d: u8) -> i32 {
+const fn days_from_civil(year: u16, m: u8, d: u8) -> i32 {
+    // Every input is a u16 or a u8, so no step below can overflow an i32 — and the
+    // types, not a comment, are what let the compiler drop the overflow checks.
     let m = m as i32;
     let d = d as i32;
-    let y = if m <= 2 { y - 1 } else { y };
+    let y = year as i32 - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
     let mp = (m + 9) % 12;
@@ -367,8 +434,23 @@ const fn days_from_civil(y: i32, m: u8, d: u8) -> i32 {
     era * 146_097 + doe - 719_468
 }
 
-/// ISO day of week, 1 = Monday. `0xFF` when the date is not a real one.
-const fn day_of_week(y: i32, m: u8, d: u8) -> u8 {
+/// The civil date `days` after 1970-01-01, by Howard Hinnant's algorithm: the inverse of
+/// [`days_from_civil`].
+const fn civil_from_days(days: i32) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
+}
+
+/// ISO day of week, 1 = Monday, of a real date.
+const fn day_of_week(y: u16, m: u8, d: u8) -> u8 {
     // 1970-01-01 was a Thursday, ISO day 4.
     ((days_from_civil(y, m, d) + 3).rem_euclid(7) + 1) as u8
 }
@@ -389,10 +471,76 @@ mod tests {
         assert_eq!(dt.to_bytes(), raw);
     }
 
+    /// 003-checked-clock-and-links/SR-005: known answers and both endpoints.
+    #[test]
+    fn unix_seconds_become_a_concrete_utc_clock() {
+        // Known answers: the epoch, one second before it, a leap day, both endpoints.
+        // (year, month, day, weekday, hour, minute, second)
+        type Civil = (u16, u8, u8, u8, u8, u8, u8);
+        let cases: [(i64, Civil); 5] = [
+            (0, (1970, 1, 1, 4, 0, 0, 0)),
+            (-1, (1969, 12, 31, 3, 23, 59, 59)),
+            (1_709_164_800, (2024, 2, 29, 4, 0, 0, 0)),
+            (DateTime::MIN_UNIX_SECONDS, (0, 1, 1, 6, 0, 0, 0)),
+            (DateTime::MAX_UNIX_SECONDS, (65534, 12, 31, 1, 23, 59, 59)),
+        ];
+        for (secs, (y, mo, d, wd, h, mi, s)) in cases {
+            let dt = DateTime::from_unix_seconds(secs).unwrap();
+            assert_eq!(
+                (dt.year, dt.month, dt.day_of_month, dt.day_of_week, dt.hour, dt.minute, dt.second),
+                (y, mo, d, wd, h, mi, s),
+                "{secs}"
+            );
+            assert_eq!((dt.hundredths, dt.deviation, dt.status), (0, 0, ClockStatus(0)));
+            assert!(!dt.has_wildcard());
+            assert_eq!(dt.to_unix_seconds(), Some(secs));
+        }
+        assert_eq!(DateTime::from_unix_seconds(DateTime::MIN_UNIX_SECONDS - 1), None);
+        assert_eq!(
+            DateTime::from_unix_seconds(DateTime::MAX_UNIX_SECONDS + 1),
+            None,
+            "year 65535 is the wildcard"
+        );
+        assert_eq!(DateTime::from_unix_seconds(i64::MIN), None);
+        assert_eq!(DateTime::from_unix_seconds(i64::MAX), None);
+    }
+
+    #[test]
+    fn from_unix_seconds_agrees_with_from_civil_every_day_for_a_cycle() {
+        // 400 years is one full Gregorian cycle: every leap rule is exercised.
+        let mut secs = DateTime::from_civil(1800, 1, 1, 13, 14, 15, 0).unwrap().to_unix_seconds().unwrap();
+        for _ in 0..146_097 {
+            let dt = DateTime::from_unix_seconds(secs).unwrap();
+            let civil =
+                DateTime::from_civil(dt.year, dt.month, dt.day_of_month, dt.hour, dt.minute, dt.second, 0);
+            assert_eq!(civil, Some(dt));
+            assert_eq!(dt.to_unix_seconds(), Some(secs));
+            secs += 86_400;
+        }
+    }
+
+    /// 003-checked-clock-and-links/SR-005
+    #[test]
+    fn from_civil_refuses_what_names_no_instant() {
+        let ok = |y, mo, d, h, mi, s, off| DateTime::from_civil(y, mo, d, h, mi, s, off).is_some();
+        assert!(ok(2024, 2, 29, 23, 59, 59, 0));
+        assert!(!ok(2025, 2, 29, 0, 0, 0, 0), "2025 is not a leap year");
+        assert!(!ok(2025, 2, 31, 0, 0, 0, 0));
+        assert!(!ok(2025, 13, 1, 0, 0, 0, 0));
+        assert!(!ok(2025, 0, 1, 0, 0, 0, 0));
+        assert!(!ok(2025, 1, 0, 0, 0, 0, 0));
+        assert!(!ok(2025, 1, 1, 24, 0, 0, 0));
+        assert!(!ok(2025, 1, 1, 0, 60, 0, 0));
+        assert!(!ok(2016, 12, 31, 23, 59, 60, 0), "a leap second has no Unix value");
+        assert!(!ok(0xFFFF, 1, 1, 0, 0, 0, 0), "the wildcard year");
+        assert!(!ok(2025, 1, 1, 0, 0, 0, i16::MIN), "its deviation is the not-specified marker");
+        assert!(ok(2025, 1, 1, 0, 0, 0, i16::MAX));
+    }
+
     #[test]
     fn deviation_is_minutes_behind_utc() {
         // Central European Time in winter is UTC+1, so the deviation is -60.
-        let dt = DateTime::from_civil(2025, 1, 15, 12, 0, 0, 60);
+        let dt = DateTime::from_civil(2025, 1, 15, 12, 0, 0, 60).unwrap();
         assert_eq!(dt.deviation, -60);
         assert_eq!(dt.utc_offset_minutes(), Some(60));
         // 2025-01-15T12:00:00+01:00 is 11:00 UTC.
@@ -401,7 +549,7 @@ mod tests {
 
     #[test]
     fn an_absent_deviation_is_not_utc() {
-        let mut dt = DateTime::from_civil(2025, 1, 15, 12, 0, 0, 0);
+        let mut dt = DateTime::from_civil(2025, 1, 15, 12, 0, 0, 0).unwrap();
         dt.deviation = DEVIATION_NOT_SPECIFIED;
         assert_eq!(dt.utc_offset_minutes(), None);
         assert_eq!(dt.to_unix_seconds(), None, "must refuse rather than assume UTC");
@@ -411,7 +559,7 @@ mod tests {
     fn a_wildcard_is_not_a_timestamp() {
         assert!(DateTime::WILDCARD.has_wildcard());
         assert_eq!(DateTime::WILDCARD.to_unix_seconds(), None);
-        let mut last_day = DateTime::from_civil(2025, 6, 1, 6, 0, 0, 120);
+        let mut last_day = DateTime::from_civil(2025, 6, 1, 6, 0, 0, 120).unwrap();
         last_day.day_of_month = 0xFE; // last day of month
         assert!(last_day.has_wildcard());
         assert_eq!(last_day.to_unix_seconds(), None);
@@ -419,49 +567,49 @@ mod tests {
 
     #[test]
     fn epoch_and_a_leap_day() {
-        let epoch = DateTime::from_civil(1970, 1, 1, 0, 0, 0, 0);
+        let epoch = DateTime::from_civil(1970, 1, 1, 0, 0, 0, 0).unwrap();
         assert_eq!(epoch.to_unix_seconds(), Some(0));
         assert_eq!(epoch.day_of_week, 4, "1970-01-01 was a Thursday");
-        let leap = DateTime::from_civil(2024, 2, 29, 0, 0, 0, 0);
+        let leap = DateTime::from_civil(2024, 2, 29, 0, 0, 0, 0).unwrap();
         assert_eq!(leap.to_unix_seconds(), Some(1_709_164_800));
         assert_eq!(leap.day_of_week, 4, "2024-02-29 was a Thursday");
     }
 
     #[test]
     fn out_of_range_fields_are_refused() {
-        let mut dt = DateTime::from_civil(2025, 1, 1, 0, 0, 0, 0);
+        let mut dt = DateTime::from_civil(2025, 1, 1, 0, 0, 0, 0).unwrap();
         dt.month = 13;
         assert_eq!(dt.to_unix_seconds(), None);
-        let mut dt = DateTime::from_civil(2025, 1, 1, 0, 0, 0, 0);
+        let mut dt = DateTime::from_civil(2025, 1, 1, 0, 0, 0, 0).unwrap();
         dt.hour = 24;
         assert_eq!(dt.to_unix_seconds(), None);
     }
 
     #[test]
     fn a_day_that_does_not_exist_in_its_month_is_refused() {
-        let mut dt = DateTime::from_civil(2025, 2, 28, 12, 0, 0, 0);
+        let mut dt = DateTime::from_civil(2025, 2, 28, 12, 0, 0, 0).unwrap();
         assert!(dt.to_unix_seconds().is_some());
         dt.day_of_month = 29;
         assert_eq!(dt.to_unix_seconds(), None, "2025 is not a leap year");
-        let mut leap = DateTime::from_civil(2024, 2, 28, 12, 0, 0, 0);
+        let mut leap = DateTime::from_civil(2024, 2, 28, 12, 0, 0, 0).unwrap();
         leap.day_of_month = 29;
         assert!(leap.to_unix_seconds().is_some(), "2024 is");
-        let mut april = DateTime::from_civil(2025, 4, 30, 12, 0, 0, 0);
+        let mut april = DateTime::from_civil(2025, 4, 30, 12, 0, 0, 0).unwrap();
         assert!(april.to_unix_seconds().is_some());
         april.day_of_month = 31;
         assert_eq!(april.to_unix_seconds(), None, "April has thirty days");
         // The century rule.
-        let mut y1900 = DateTime::from_civil(1900, 2, 28, 0, 0, 0, 0);
+        let mut y1900 = DateTime::from_civil(1900, 2, 28, 0, 0, 0, 0).unwrap();
         y1900.day_of_month = 29;
         assert_eq!(y1900.to_unix_seconds(), None);
-        let mut y2000 = DateTime::from_civil(2000, 2, 28, 0, 0, 0, 0);
+        let mut y2000 = DateTime::from_civil(2000, 2, 28, 0, 0, 0, 0).unwrap();
         y2000.day_of_month = 29;
         assert!(y2000.to_unix_seconds().is_some());
     }
 
     #[test]
     fn a_leap_second_has_no_unix_timestamp() {
-        let mut dt = DateTime::from_civil(2016, 12, 31, 23, 59, 59, 0);
+        let mut dt = DateTime::from_civil(2016, 12, 31, 23, 59, 59, 0).unwrap();
         assert!(dt.to_unix_seconds().is_some());
         dt.second = 60;
         assert_eq!(dt.to_unix_seconds(), None, "23:59:60 is not a Unix second");

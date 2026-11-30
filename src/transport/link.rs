@@ -13,6 +13,8 @@ use std::net::TcpStream;
 #[cfg(feature = "wrapper")]
 use std::net::ToSocketAddrs;
 use std::time::Duration;
+#[cfg(feature = "wrapper")]
+use std::time::Instant;
 #[cfg(feature = "hdlc")]
 use std::vec;
 use std::vec::Vec;
@@ -51,7 +53,19 @@ fn deliver(apdu: &[u8], buf: &mut [u8]) -> io::Result<usize> {
 /// The DLMS wrapper (IEC 62056-4-7) over TCP: eight bytes of header per APDU.
 ///
 /// The wrapper ports are the service access points: the client's (0x10 public client,
-/// 0x20 reader, 0x30 management) and the logical device's (1 is management).
+/// 0x20 reader, 0x30 management) and the logical device's (1 is management). A reply
+/// must come from the server port to the client port, announce no more than
+/// [`with_max_apdu`](Self::with_max_apdu) bytes and fit the receive buffer; all three are
+/// checked on the header, before any of the body is read.
+///
+/// ```no_run
+/// # use std::time::{Duration, Instant};
+/// # use dlms_cosem_kit::transport::WrapperTransport;
+/// let mut link = WrapperTransport::connect("10.0.0.5:4059", 0x10, 0x01)?.with_max_apdu(2048);
+/// // One budget for the whole association, however the meter paces its bytes.
+/// link.set_deadline(Some(Instant::now() + Duration::from_secs(20)));
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug)]
 #[cfg(feature = "wrapper")]
 pub struct WrapperTransport {
@@ -60,6 +74,8 @@ pub struct WrapperTransport {
     server_wport: u16,
     reassembler: super::wrapper::StreamReassembler,
     buffered: Vec<u8>,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
 }
 
 #[cfg(feature = "wrapper")]
@@ -82,20 +98,65 @@ impl WrapperTransport {
             stream,
             client_wport,
             server_wport,
-            reassembler: super::wrapper::StreamReassembler::new(u16::MAX),
+            reassembler: super::wrapper::StreamReassembler::new(u16::MAX)
+                .with_peer(server_wport, client_wport),
             buffered: Vec::new(),
+            timeout: None,
+            deadline: None,
         };
         t.set_timeout(Some(DEFAULT_TIMEOUT))?;
         Ok(t)
     }
 
-    /// Bound how long a read or a write may block. `None` waits for ever.
+    /// Refuse a reply announcing more than `max_apdu` bytes. The default is 65 535; the
+    /// receive buffer bounds it further.
+    #[must_use]
+    pub fn with_max_apdu(mut self, max_apdu: u16) -> Self {
+        self.reassembler =
+            super::wrapper::StreamReassembler::new(max_apdu).with_peer(self.server_wport, self.client_wport);
+        self
+    }
+
+    /// Bound how long one read or write may block. `None` waits for ever.
     ///
     /// # Errors
     /// When the socket refuses the setting.
     pub fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(timeout)?;
-        self.stream.set_write_timeout(timeout)
+        self.stream.set_write_timeout(timeout)?;
+        self.timeout = timeout;
+        Ok(())
+    }
+
+    /// Fail every read and write once `deadline` has passed, until it is cleared with
+    /// `None`. Unlike the timeout, which restarts with every byte, this bounds a whole
+    /// exchange: a meter trickling one byte at a time cannot stretch it.
+    pub const fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// Set the socket timeouts to whatever is left before the deadline.
+    fn arm(&self) -> io::Result<()> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the deadline passed"));
+        }
+        let wait = Some(self.timeout.map_or(left, |t| t.min(left)));
+        self.stream.set_read_timeout(wait)?;
+        self.stream.set_write_timeout(wait)
+    }
+
+    /// A socket timeout that the deadline caused is the deadline's error.
+    fn expired(&self, e: io::Error) -> io::Error {
+        let timed_out = matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
+        if timed_out && self.deadline.is_some_and(|d| Instant::now() >= d) {
+            io::Error::new(io::ErrorKind::TimedOut, "the deadline passed")
+        } else {
+            e
+        }
     }
 }
 
@@ -105,24 +166,54 @@ impl Transport for WrapperTransport {
         let mut framed = Vec::with_capacity(apdu.len().saturating_add(super::wrapper::Header::LEN));
         let wpdu = super::wrapper::Wpdu::new(self.client_wport, self.server_wport, apdu).map_err(protocol)?;
         crate::codec::Encode::encode(&wpdu, &mut framed).map_err(protocol)?;
-        self.stream.write_all(&framed)
+        let mut rest = framed.as_slice();
+        while !rest.is_empty() {
+            self.arm()?;
+            match self.stream.write(rest) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "the meter stopped reading")),
+                Ok(n) => rest = rest.get(n..).unwrap_or(&[]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(self.expired(e)),
+            }
+        }
+        Ok(())
     }
 
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut chunk = [0u8; 2048];
         loop {
-            if let Some((wpdu, used)) = self.reassembler.next_pdu(&self.buffered).map_err(protocol)? {
-                let n = deliver(wpdu.apdu, buf)?;
-                self.buffered.drain(..used);
-                return Ok(n);
-            }
-            let n = read_some(&mut self.stream, &mut chunk)?;
-            self.buffered.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+            // Read the header alone, check it, then read exactly its body: no byte of a
+            // refused PDU is buffered, and none of the next PDU either.
+            let want = match self.reassembler.header(&self.buffered).map_err(protocol)? {
+                None => super::wrapper::Header::LEN.saturating_sub(self.buffered.len()),
+                Some(header) => {
+                    if usize::from(header.length) > buf.len() {
+                        return Err(invalid("an APDU larger than the receive buffer"));
+                    }
+                    if let Some((wpdu, used)) = self.reassembler.next_pdu(&self.buffered).map_err(protocol)? {
+                        let n = deliver(wpdu.apdu, buf)?;
+                        self.buffered.drain(..used);
+                        return Ok(n);
+                    }
+                    (super::wrapper::Header::LEN + usize::from(header.length))
+                        .saturating_sub(self.buffered.len())
+                }
+            };
+            self.arm()?;
+            let cap = want.min(chunk.len());
+            let into = chunk.get_mut(..cap).unwrap_or(&mut []);
+            let n = read_some(&mut self.stream, into).map_err(|e| self.expired(e))?;
+            self.buffered.extend_from_slice(into.get(..n).unwrap_or(&[]));
         }
     }
 
     fn close(&mut self) -> io::Result<()> {
-        self.stream.shutdown(std::net::Shutdown::Both)
+        match self.stream.shutdown(std::net::Shutdown::Both) {
+            // The meter hung up first, which is how a release normally ends; macOS says
+            // so (ENOTCONN) where Linux does not.
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            other => other,
+        }
     }
 }
 

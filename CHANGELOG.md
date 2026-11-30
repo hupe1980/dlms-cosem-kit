@@ -7,6 +7,48 @@ one**.
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html
 
+## [0.4.0] — 2026-11-30
+
+### Added
+
+- `DateTime::from_unix_seconds`: a UTC clock (deviation 0, hundredths 0, status 0, weekday
+  set) for years 0–65 534, `None` outside. `DateTime::MIN_UNIX_SECONDS` / `MAX_UNIX_SECONDS`.
+- `WrapperTransport::with_max_apdu` and `set_deadline`. The deadline bounds every read and
+  write of an exchange, which a per-call timeout cannot.
+- `StreamReassembler::with_peer` and `header`: the ports and length are checked on the
+  eight header bytes, before the body is awaited.
+- `Client::disconnect` closes the link without a release.
+- `acse::ReleaseResponseReason`, `ClientError::ReleaseRefused`, `ClientError::NotAssociated`,
+  `server::AuditEvent::Abandoned`.
+
+### Changed (breaking)
+
+- `Client::release` succeeds only on a release response whose reason is absent or normal.
+  A refusal is `ReleaseRefused`, and a meter that hangs up first is an I/O error. After an
+  interrupted transfer, every call returns `NotAssociated` without sending. **Migration:**
+  call `disconnect` where the old lenient release was intended.
+- `WrapperTransport` refuses replies from ports other than the configured pair, and
+  replies longer than the receive buffer, on the header. It reads the header, then
+  exactly the body, so no byte of a refused reply is buffered.
+- `DateTime::from_civil` returns `Option` and refuses impossible dates and times, the
+  wildcard year and an offset of `i16::MIN`. Hundredths are 0, not "not specified".
+  **Migration:** add `?`, `.ok_or(…)` or `.expect(…)`.
+- `StreamReassembler::new(0)` admits only empty APDUs; it no longer means unbounded. The
+  type no longer implements `Default`.
+- `Rlre::reason` is `Option<ReleaseResponseReason>`. `Response::Released` carries it as
+  `Released { reason }`.
+- `Server::reset` records `AuditEvent::Abandoned` when it ends an association, and
+  nothing otherwise. It used to record `Released`.
+
+### Fixed
+
+- `WrapperTransport::close` treats `NotConnected` (macOS, after the meter hung up first)
+  as closed.
+- The server answered a release with the request's reason, so `urgent` came back as
+  `not-finished`. It now answers `normal`.
+- A P1 timestamp naming an impossible date, such as month 13, is refused.
+- The documentation site no longer shows doc-test setup lines.
+
 ## [0.3.0] — 2026-11-26
 
 - Added `Client::get_into` for ordinary and selected GETs that borrow caller storage.
@@ -114,6 +156,7 @@ at — see [the status page](https://hupe1980.github.io/dlms-cosem-kit/docs/stat
 **Interoperability has not been tested.** Almost every green test is this crate agreeing
 with itself.
 
+[0.4.0]: https://github.com/hupe1980/dlms-cosem-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/dlms-cosem-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/dlms-cosem-kit/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hupe1980/dlms-cosem-kit/releases/tag/v0.1.0

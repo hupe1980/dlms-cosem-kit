@@ -25,10 +25,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for row in profile.as_array().unwrap_or(&[]) {
         println!("{row}");                     // {1000000, 0} — DataBuf prints readably
     }
-    meter.release()?;
+    meter.release()?;                          // Ok only once the meter confirmed it
     Ok(())
 }
 ```
+
+`release` succeeds only on a release response that releases, so a reader can commit on
+it; a meter that hangs up first is an error. `disconnect` closes without releasing.
+Replies must come from the configured ports and fit the receive buffer, checked on the
+header. `link.set_deadline(Some(Instant::now() + budget))` bounds a whole association,
+however slowly the meter sends.
 
 Over HDLC — an optical probe, an RS-485 bus, a TCP-to-serial bridge — only the first line
 changes: `HdlcTransport::connect(stream, Address::client(0x10), Address::server(1, 17))?`.
@@ -295,10 +301,11 @@ let mut params = [0u8; 64];
 let by_entry = EntryDescriptor::entries(3, 7).to_selective_access(&mut params)?;
 assert_eq!(by_entry.selector, 2);
 
-// By clock: a day of a load profile.
+// By clock: a day of a load profile, from Unix seconds or from civil fields. Both are
+// checked and return `None` for anything that names no instant.
 let mut params = [0u8; 96];
-let from = DateTime::from_civil(2026, 9, 1, 0, 0, 0, 120);
-let to = DateTime::from_civil(2026, 9, 2, 0, 0, 0, 120);
+let from = DateTime::from_unix_seconds(1_788_220_800).ok_or("out of range")?; // 2026-09-01T00:00Z
+let to = DateTime::from_civil(2026, 9, 2, 2, 0, 0, 120).ok_or("not a date")?;  // the same, a day on
 let by_range = RangeDescriptor::by_clock(from, to).to_selective_access(&mut params)?;
 assert_eq!(by_range.selector, 1);
 # Ok(())
@@ -613,7 +620,7 @@ let mut sender: PushSender<_> = PushSender::new(
 
 let mut frame = [0u8; 512];
 let n = sender.notify(
-    Some(DateTime::from_civil(2026, 9, 6, 8, 0, 0, 120)),   // when the values were taken
+    Some(DateTime::from_unix_seconds(1_788_674_400).ok_or("out of range")?), // when taken
     &captured_values,                                       // what the push object list produced
     &mut frame,
 )?;
@@ -911,7 +918,7 @@ assert_eq!(attribute_name(152, 0, 2), None);
 
 ```toml
 [dependencies]
-dlms-cosem-kit = { version = "0.3", default-features = false, features = [
+dlms-cosem-kit = { version = "0.4", default-features = false, features = [
     "client", "hdlc", "suite0",
 ] }
 ```

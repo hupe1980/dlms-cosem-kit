@@ -24,8 +24,8 @@
 //! `no_std` core gains no dependency.
 
 use dlms_cosem_kit::acse::{
-    Aare, Aarq, ApplicationContext, AssociationResult, AuthMechanism, Diagnostic, ReleaseReason, Rlre, Rlrq,
-    UserDiagnostic,
+    Aare, Aarq, ApplicationContext, AssociationResult, AuthMechanism, Diagnostic, ReleaseReason,
+    ReleaseResponseReason, Rlre, Rlrq, UserDiagnostic,
 };
 use dlms_cosem_kit::axdr::{ClockStatus, Data, DateTime};
 use dlms_cosem_kit::codec::{Decode, Encode, SliceWriter, Writer};
@@ -154,7 +154,8 @@ fn datetime(rng: &mut Rng) -> DateTime {
         rng.below(60) as u8,
         rng.below(60) as u8,
         (rng.below(48) as i16 - 24) * 30,
-    );
+    )
+    .unwrap();
     match rng.below(4) {
         0 => dt.year = 0xFFFF,
         1 => dt.month = 0xFE,
@@ -508,6 +509,14 @@ fn the_association_apdus_round_trip() {
         Some(ReleaseReason::Other(5)),
     ] {
         round_trips(&Rlrq { reason, user_information: None }, "rlrq");
+    }
+    for reason in [
+        None,
+        Some(ReleaseResponseReason::Normal),
+        Some(ReleaseResponseReason::NotFinished),
+        Some(ReleaseResponseReason::UserDefined),
+        Some(ReleaseResponseReason::Other(5)),
+    ] {
         round_trips(&Rlre { reason, user_information: Some(user_info) }, "rlre");
     }
 }

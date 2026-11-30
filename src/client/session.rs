@@ -2,7 +2,7 @@
 
 use crate::acse::{
     Aare, Aarq, ApplicationContext, AssociationResult, AuthMechanism, Diagnostic, Referencing, ReleaseReason,
-    Rlrq,
+    ReleaseResponseReason, Rlrq,
 };
 use crate::axdr::Data;
 use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, SliceWriter, Writer};
@@ -138,8 +138,13 @@ pub enum Response<'a> {
     },
     /// The server refused the APDU itself.
     Exception(ExceptionResponse),
-    /// The server released the association.
-    Released,
+    /// The server answered the release. Absent or [`ReleaseResponseReason::Normal`]
+    /// means released; anything else is the server refusing. Either way this session is
+    /// closed.
+    Released {
+        /// The server's reason, when given.
+        reason: Option<ReleaseResponseReason>,
+    },
     /// A block of a response arriving as general block transfer, inside a window the
     /// server is still streaming. Receive the next APDU; send nothing.
     Pending,
@@ -1406,9 +1411,9 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             #[cfg(feature = "sn")]
             Apdu::WriteResponse(r) => Response::WriteResults(r.results),
             Apdu::ExceptionResponse(e) => Response::Exception(e),
-            Apdu::Rlre(_) => {
+            Apdu::Rlre(rlre) => {
                 self.state = SessionState::Closed;
-                Response::Released
+                Response::Released { reason: rlre.reason }
             }
             _ => return Err(Error::new(ErrorKind::UnexpectedMessage, 0)),
         };

@@ -163,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Meter {
             energy_wh: 12_345_678,
-            time: DateTime::from_civil(2026, 9, 6, 12, 0, 0, 120),
+            time: DateTime::from_civil(2026, 9, 6, 12, 0, 0, 120).expect("a real date"),
             breaker_closed: true,
         },
         RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), Rng),
@@ -217,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ---- 3. Write the clock. -----------------------------------------------------
-    let new_time = DateTime::from_civil(2026, 9, 6, 13, 30, 0, 120);
+    let new_time = DateTime::from_civil(2026, 9, 6, 13, 30, 0, 120).expect("a real date");
     println!("→ SET 0-0:1.0.0*255 attribute 2");
     let n = client.set_request(
         AttributeDescriptor::new(8, CLOCK, 2),
