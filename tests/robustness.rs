@@ -112,17 +112,16 @@ fn decoders() -> Vec<Decoder> {
         ("hdlc", |b| {
             let mut framer = hdlc::Framer::new();
             match framer.next_frame(b) {
-                Ok(hdlc::Found::Frame { frame, consumed }) => {
+                hdlc::Found::Frame { frame, consumed } => {
                     assert!(consumed <= b.len(), "a framer consumed more than it was given");
                     assert!(
                         frame.information.len() <= b.len(),
                         "an information field longer than the whole input"
                     );
                 }
-                Ok(hdlc::Found::Incomplete { discard }) => {
+                hdlc::Found::Incomplete { discard } => {
                     assert!(discard <= b.len(), "a framer discarded more than it was given");
                 }
-                Err(_) => {}
             }
         }),
         ("wrapper", |b| {
@@ -312,7 +311,7 @@ fn a_length_that_lies_is_refused_not_believed() {
     // An HDLC frame whose length field exceeds what arrived.
     let mut framer = hdlc::Framer::new();
     assert!(matches!(
-        framer.next_frame(&[0x7E, 0xA7, 0xFF, 0x03, 0x21, 0x93]).unwrap(),
+        framer.next_frame(&[0x7E, 0xA7, 0xFF, 0x03, 0x21, 0x93]),
         hdlc::Found::Incomplete { .. }
     ));
 }
@@ -344,19 +343,8 @@ fn a_zero_width_compact_array_row_is_refused_rather_than_split_forever() {
 
 #[test]
 fn a_compact_array_whose_description_multiplies_is_refused_before_it_is_walked() {
-    // Found by the fuzzer, and the first finding that was a real denial of service
-    // rather than a wrong assertion. Fourteen bytes:
-    //
-    //     array 7425 of array 285 of array 257 of structure {}
-    //
-    // The depth bound does not catch it — the nesting is four deep. `leaf_count` does
-    // not catch it either, and this is the trap: the product is *zero*, because the
-    // innermost shape holds nothing. Zero leaves still costs 7425 × 285 × 257 ≈ 5.4e8
-    // iterations to find out, and the guard that refuses a zero-width row only runs
-    // once the walk it is guarding has returned. libFuzzer timed out at 20 minutes.
-    //
-    // The fix bounds the work rather than the result, because the work is what the
-    // sender chooses.
+    // array 7425 of array 285 of array 257 of structure {}: fourteen bytes and no values, but
+    // 5.4e8 steps to find that out. The work is bounded, not the result.
     let bytes = [0x13, 0x01, 0x1d, 0x01, 0x01, 0x1d, 0x01, 0x01, 0x01, 0x02, 0x00, 0x02, 0x25, 0x02];
     let d = Data::from_bytes(&bytes).expect("the description itself is well formed");
     let Data::CompactArray(c) = d else { panic!("expected a compact array") };
@@ -476,20 +464,9 @@ fn an_hdlc_header_cannot_reach_past_its_own_frame() {
 
 /// The general block transfer procedure under a hostile sender.
 ///
-/// A decoder test proves one block cannot crash the parser; this proves the *procedure*
-/// cannot. Blocks arrive in any order, repeated, from beyond a gap, with any window and
-/// any last-block flag, and the receiver must gather or refuse each one without aborting.
-///
-/// The invariant is the one the retry sub-procedure rests on: **a block is either
-/// accepted whole or not at all.** When the receiver advances its run to a block's number
-/// it stored exactly that block's payload; when it does not advance, it stored nothing.
-/// A receiver that got this wrong would send a rewinding sender to the wrong byte, and
-/// the reassembled APDU would be wrong rather than absent — the failure with no error
-/// attached to it.
-///
-/// Note what the invariant is *not*: "acknowledging a block means the buffer grew". A
-/// block may carry an empty payload, and then the run advances while the length does not.
-/// The loose phrasing is false for a frame a peer is entitled to send.
+/// Blocks arrive in any order, repeated, or from beyond a gap. A block is stored whole or not at
+/// all; otherwise a sender that goes back would resume at the wrong byte. A block may be empty,
+/// so the run can advance without the buffer growing.
 #[test]
 fn a_general_block_transfer_block_is_accepted_whole_or_not_at_all() {
     use dlms_cosem_kit::xdlms::{BlockControl, GbtAction, GbtReceiver, GeneralBlockTransfer};
@@ -538,29 +515,53 @@ fn a_general_block_transfer_block_is_accepted_whole_or_not_at_all() {
     }
 }
 
-/// The case `cargo fuzz` found: an in-order block with an **empty** payload.
-///
-/// It is a legitimate frame — the run advances, no bytes are stored — and it is kept here
-/// as a regression because the fuzzer only reaches it on a nightly toolchain with time to
-/// spend, while this runs on stable on every commit.
+/// An in-order block with an empty payload is an acknowledgement, not data: the receiver
+/// refuses it and keeps what it has gathered.
 #[test]
-fn a_block_with_an_empty_payload_advances_the_run_without_storing_anything() {
+fn a_block_with_an_empty_payload_does_not_advance_the_run() {
     use dlms_cosem_kit::codec::Decode;
     use dlms_cosem_kit::xdlms::{GbtAction, GbtReceiver, GeneralBlockTransfer};
 
-    // control 0x00, block 1, ack 0, zero-length data.
-    let block = GeneralBlockTransfer::from_bytes(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x00]).unwrap();
-    assert!(block.block_data.is_empty());
-
     let mut storage = [0u8; 64];
     let mut receiver = GbtReceiver::new(&mut storage);
-    assert_eq!(receiver.push(&block).unwrap(), GbtAction::Acknowledge);
-    assert_eq!(receiver.acknowledged(), 1, "the run reaches block one");
-    assert_eq!(receiver.len(), 0, "and no bytes were stored, because none were sent");
+    let one = GeneralBlockTransfer::from_bytes(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0xAB]).unwrap();
+    assert_eq!(receiver.push(&one).unwrap(), GbtAction::Acknowledge);
 
-    // The transfer continues from there exactly as if the empty block had carried data.
-    // control 0x80 (last block), block 2, ack 0, two bytes of data.
-    let two = GeneralBlockTransfer::from_bytes(&[0x80, 0x00, 0x02, 0x00, 0x00, 0x02, 0xAB, 0xCD]).unwrap();
+    // Control 0x80 (last block), block 2, acknowledging 1, no data.
+    let empty = GeneralBlockTransfer::from_bytes(&[0x80, 0x00, 0x02, 0x00, 0x01, 0x00]).unwrap();
+    assert_eq!(receiver.push(&empty).unwrap_err().kind, ErrorKind::UnexpectedMessage);
+    assert_eq!((receiver.acknowledged(), receiver.len()), (1, 1));
+
+    let two = GeneralBlockTransfer::from_bytes(&[0x80, 0x00, 0x02, 0x00, 0x00, 0x01, 0xCD]).unwrap();
     assert_eq!(receiver.push(&two).unwrap(), GbtAction::Complete);
     assert_eq!(receiver.apdu(), [0xAB, 0xCD]);
+}
+
+/// Two inputs whose compact arrays ask for far more work than they have bytes. The unit
+/// tests in `axdr` count the steps; this holds the time a caller sees.
+#[test]
+fn a_small_value_cannot_ask_for_much_work() {
+    // A description of 20 000 bytes behind each of 65 535 elements.
+    let mut cpu = vec![19, 2, 2, 1, 0xFF, 0xFF, 2, 2, 1, 0, 0, 2, 0x82, 0x4E, 0x20];
+    cpu.extend(std::iter::repeat_n(0u8, 20_000));
+    cpu.extend([0, 17, 1, 1]);
+    // Eight compact arrays that each describe a million values.
+    let mut memory = vec![1, 8];
+    for _ in 0..8 {
+        memory.extend([19, 2, 2, 1, 0xFF, 0xFF, 1, 0, 15, 0, 17, 1, 1]);
+    }
+
+    let refused = |name: &str, expand: &dyn Fn() -> dlms_cosem_kit::Result<()>| {
+        let start = std::time::Instant::now();
+        let e = expand().unwrap_err();
+        let took = start.elapsed();
+        assert_eq!(e.kind, ErrorKind::WorkExceeded, "{name}");
+        assert!(took < std::time::Duration::from_millis(50), "{name}: {took:?}");
+    };
+    refused("rows", &|| match Data::from_bytes(&cpu)? {
+        Data::CompactArray(c) => c.row_count().map(|_| ()),
+        _ => Ok(()),
+    });
+    refused("deep", &|| DataBuf::parse(&cpu).map(|_| ()));
+    refused("many", &|| DataBuf::parse(&memory).map(|_| ()));
 }

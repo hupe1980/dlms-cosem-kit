@@ -1,61 +1,42 @@
 +++
 title = "Embedded and no_std"
-description = "Build dlms-cosem-kit for a Cortex-M or RISC-V microcontroller with no allocator, and check the panic-freedom claim yourself in one command."
+description = "Build dlms-cosem-kit for a microcontroller without an allocator, and check yourself that it contains no panic code."
 weight = 60
+
+[extra]
+seo_title = "DLMS/COSEM on microcontrollers with no_std"
 +++
 
-## Building without a standard library
+## Build
 
 ```toml
 [dependencies]
-dlms-cosem-kit = { version = "0.4", default-features = false, features = [
+dlms-cosem-kit = { version = "0.5", default-features = false, features = [
     "client", "hdlc", "suite0",
 ] }
 ```
 
-This configuration enables the client, HDLC and suite-0 protection without an allocator.
-Add `server`, `wrapper` or `p1` for those components.
+This needs no allocator. Add `server`, `wrapper` or `p1` as you need them, and `alloc` for owned
+values (`DataBuf`) and `Vec` as an output.
 
-`alloc` adds the owned `DataBuf` tree, `Vec` as an output sink, and expanding a compact
-array into owned rows. `heapless` adds `heapless::Vec` as an output sink for a build with
-no allocator at all.
+CI builds for `thumbv7em-none-eabihf`, `riscv32imac-unknown-none-elf` and `wasm32-unknown-unknown`,
+with and without `alloc`.
 
-`thumbv7em-none-eabihf`, `riscv32imac-unknown-none-elf` and `wasm32-unknown-unknown` are
-built in CI, with and without `alloc`.
+## Memory
 
-## Where the memory goes
+- `ClientSession<P, N>` uses `N` bytes to build a request. Replies go into your buffers.
+- `Server<S, P, N>` holds two buffers of `N` bytes, and `handle` uses more of them on the stack. `N`
+  limits a whole value, not a message: a profile of eight kilobytes needs `N` of 8192, whatever size
+  of message was agreed. Measure the stack on your target.
+- `PushLink` needs a buffer for the largest APDU and one frame.
 
-The server has a const-generic buffer size:
+A value that does not fit is an error. Nothing is cut off silently.
 
-```rust,ignore
-let server: Server<MyStore, MyProvider, 4096> = Server::new(config, store, provider);
-```
+## No panics
 
-That `N` and the negotiated PDU size are **different limits**, and confusing them is the
-usual mistake:
-
-- `max_pdu_size` bounds one *message*. A value larger than it is delivered over block
-  transfer, however many blocks that takes.
-- `N` bounds the whole *value*, because a response is built before it is cut up. A meter
-  whose load profile encodes to eight kilobytes needs `N` of at least that, whatever PDU
-  size it negotiates.
-
-A store that overruns `N` gets a write error from its output sink and reports whatever
-result it chooses. Nothing is truncated silently.
-
-The sans-I/O engines use caller-provided reassembly buffers. Budget stack space for
-multiple `N`-sized buffers during `Server::handle` and measure on your target.
-
-## No panic reachable from the network
-
-Everything in the crate faces the network before any key has been checked, so the ways a
-decoder can abort the process are denied outright:
-
-- `#![forbid(unsafe_code)]` — there is no `unsafe` anywhere in the crate;
-- `panic!`, `unwrap`, `expect`, `todo` and `unimplemented` are denied in the library;
-- every decoder returns a `Result` carrying the **byte offset** the failure happened at.
-
-Lints are an argument, though. The claim is *measured*:
+Everything here reads bytes before a key was checked. So the library has no `unsafe` code, and
+`panic!`, `unwrap` and `expect` are not allowed in it. CI also looks at the result: a release build for
+a Cortex-M must not contain panic code. Check it yourself:
 
 ```sh
 CARGO_PROFILE_RELEASE_LTO=false cargo build --release \
@@ -66,27 +47,23 @@ nm target/thumbv7em-none-eabihf/release/libdlms_cosem_kit.rlib \
   | grep -E 'core[0-9]+panicking|panic_fmt'
 ```
 
-That prints nothing, and CI fails if it ever does.
+This prints nothing. LTO is off because the archive would otherwise hold no machine code to look at.
 
-Disable LTO for this check so the archive contains machine code.
+## Randomness
 
-## Randomness and time
-
-**Randomness is injected.** A provider without an entropy source refuses to produce a high
-level security challenge rather than returning something predictable:
+HLS and dedicated keys need random numbers. Give the provider a source; without one it refuses.
 
 ```rust,ignore
-impl RandomSource for MyHardwareRng {
+impl RandomSource for Trng {
     fn fill(&self, out: &mut [u8]) -> Result<()> { /* … */ }
 }
 
-let provider = RustCryptoProvider::with_rng(KeyRing::new(guek, gak), MyHardwareRng);
+let provider = RustCryptoProvider::new(keys, Trng, load_counter());
 ```
 
-The core receives timestamps as data. Your transport supplies timers and deadlines.
+## Keys and time
 
-## Keys on a device
+Implement `CryptoProvider` to keep keys in a secure element. Store the invocation counter: see
+[Security](@/docs/security.md).
 
-The default provider keeps keys in zeroised memory. Implement `CryptoProvider` to use
-a secure element. Persist the invocation counter across restarts when reusing keys.
-See the [security guide](@/docs/security.md).
+The crate has no clock. Timeouts are the caller's part.

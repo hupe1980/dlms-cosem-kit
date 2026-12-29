@@ -1,8 +1,9 @@
 +++
 title = "Cookbook"
-description = "Rust recipes for dlms-cosem-kit: read a register, open a ciphered association, decrypt a push, read a load profile, host a meter, parse a P1 telegram."
+description = "Recipes for dlms-cosem-kit: read registers and profiles, open a ciphered association, receive a push, host a meter, read a P1 telegram."
 weight = 20
 
 [extra]
+seo_title = "DLMS/COSEM recipes in Rust"
 include = "includes/cookbook.md"
 +++

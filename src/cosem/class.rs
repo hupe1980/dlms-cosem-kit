@@ -1,7 +1,5 @@
 //! Interface classes: what an object is.
 
-use crate::obis::Obis;
-
 /// The data type an attribute holds, as the Blue Book's class descriptions give it.
 ///
 /// [`AttrType::Any`] is for attributes whose type depends on the object — a `Data`
@@ -121,29 +119,4 @@ pub trait InterfaceClass {
 
     /// The runtime descriptor for this class.
     fn descriptor() -> &'static ClassDescriptor;
-}
-
-/// An object as a client sees it in an association's object list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObjectRef {
-    /// Which class.
-    pub class_id: u16,
-    /// Which version of it the server implements.
-    pub version: u8,
-    /// The object's logical name.
-    pub logical_name: Obis,
-}
-
-impl ObjectRef {
-    /// An object reference.
-    #[must_use]
-    pub const fn new(class_id: u16, version: u8, logical_name: Obis) -> Self {
-        Self { class_id, version, logical_name }
-    }
-
-    /// The descriptor for this object's class, when the registry has one.
-    #[must_use]
-    pub fn describe(&self) -> Option<&'static ClassDescriptor> {
-        super::registry::describe(self.class_id, self.version)
-    }
 }

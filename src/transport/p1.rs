@@ -1,9 +1,7 @@
 //! The P1 customer interface: DSMR and eMUCs telegrams.
 //!
-//! P1 is the socket on the front of a Dutch, Belgian or Luxembourg meter that the
-//! customer is entitled to read. It is not DLMS on the wire — it is the ASCII data
-//! readout of IEC 62056-21 with OBIS codes — but it *is* the same object model, and a
-//! stack that speaks COSEM already knows what `1-0:1.8.1` means.
+//! Dutch and Belgian meters send text on this port: the ASCII data readout of IEC 62056-21,
+//! with OBIS codes.
 //!
 //! ```text
 //! /ISk5\2MT382-1000<CR><LF>
@@ -13,23 +11,13 @@
 //! !EF2F<CR><LF>
 //! ```
 //!
-//! Three things about this format cost people time, and each has a rule here:
+//! * The checksum covers `/` through `!`, every CR and LF included `[DSMR §6.2]`.
+//! * A value is text until you convert it: it can be a number, a hex string, a timestamp, or
+//!   an OBIS code inside a log.
+//! * [`Line::scaled`] is exact: `123456.789*kWh` is the integer 123 456 789 and the unit Wh.
 //!
-//! * **The checksum is over `/` through `!` inclusive**, including every CR and LF —
-//!   `[DSMR §6.2]`. A parser that trims lines before checking gets a mismatch it cannot
-//!   explain.
-//! * **A value is not always a number.** `0-0:96.1.1(4B3845…)` is a hex-encoded octet
-//!   string, `0-0:1.0.0(101209113020W)` is a timestamp with a daylight-saving flag, and
-//!   `1-0:99.97.0(2)(0-0:96.7.19)(…)` is a log with an OBIS code *inside* a value. So
-//!   values are handed over as text and converted by name.
-//! * **A decimal is not a float.** `123456.789*kWh` is exactly 123 456 789 Wh, and
-//!   [`Line::as_scaled`] returns that as an integer and an exponent. Parsing it into an
-//!   `f64` loses the last digit of a meter reading that a billing system will later
-//!   subtract from another one.
-//!
-//! Luxembourg's P1 is a different thing that arrives on the same connector: an
-//! *encrypted DLMS `DataNotification`*, which is [`crate::client::NotificationListener`]
-//! and not this module.
+//! Luxembourg sends encrypted DLMS on the same connector: use
+//! [`NotificationListener`](crate::client::NotificationListener).
 
 use crate::axdr::{ClockStatus, DEVIATION_NOT_SPECIFIED, DateTime, ScaledValue, Unit};
 use crate::codec::{Error, ErrorKind, Result};
@@ -39,9 +27,7 @@ use crate::obis::Obis;
 /// (that is, x¹⁶+x¹⁵+x²+1), initial value zero, no final complement — CRC-16/ARC
 /// `[DSMR §6.2]`.
 ///
-/// Not the same CRC as HDLC's frame check sequence, which is X-25: different polynomial,
-/// different initial value, and a final complement. Two CRCs in one crate is exactly the
-/// situation where one gets used for the other.
+/// HDLC uses another CRC, [`fcs16`](crate::transport::hdlc::fcs16).
 ///
 /// ```
 /// // The check value every published description of CRC-16/ARC quotes.
@@ -80,17 +66,29 @@ impl<'a> Telegram<'a> {
 
     /// Every data line, in the order the meter sent them.
     ///
-    /// A line whose OBIS code does not parse is yielded as an error rather than skipped:
-    /// a meter emitting something this crate cannot read is a fact worth surfacing, and
-    /// silently dropping lines is how a reading goes missing without a message.
+    /// A line that starts with `(` continues the one before it: DSMR 3 meters send the
+    /// gas reading that way. A line whose OBIS code does not parse is an error, not
+    /// skipped.
     pub fn lines(&self) -> impl Iterator<Item = Result<Line<'a>>> + 'a {
-        self.body.lines().filter(|l| !l.trim().is_empty()).map(Line::parse)
+        let mut rest = self.body;
+        core::iter::from_fn(move || {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                return None;
+            }
+            let mut end = line_end(rest, 0);
+            while rest.get(end..).is_some_and(|next| next.starts_with('(')) {
+                end = line_end(rest, end);
+            }
+            let (line, after) = rest.split_at_checked(end)?;
+            rest = after;
+            Some(Line::parse(line))
+        })
     }
 
     /// The first line with this OBIS code.
     ///
-    /// P1 telegrams are short — a few dozen lines — so a scan is the right shape and a
-    /// map would be a buffer the caller did not ask for.
+    /// This scans the telegram; a telegram is a few dozen lines.
     #[must_use]
     pub fn get(&self, obis: Obis) -> Option<Line<'a>> {
         self.lines().flatten().find(|l| l.obis == obis)
@@ -101,6 +99,13 @@ impl<'a> Telegram<'a> {
     pub const fn body(&self) -> &'a str {
         self.body
     }
+}
+
+/// The offset just behind the line that starts at `from`.
+fn line_end(text: &str, from: usize) -> usize {
+    text.get(from..)
+        .and_then(|t| t.find('\n'))
+        .map_or(text.len(), |at| from.saturating_add(at).saturating_add(1))
 }
 
 /// One data line: an OBIS code and its parenthesised values.
@@ -143,49 +148,44 @@ impl<'a> Line<'a> {
         self.values().nth(n)
     }
 
-    /// The first value as text.
+    /// The `n`-th value as an unsigned integer, for the counters P1 sends as `00004`.
     #[must_use]
-    pub fn as_str(&self) -> Option<&'a str> {
-        self.values().next()
+    pub fn integer(&self, n: usize) -> Option<u64> {
+        self.value(n)?.parse().ok()
     }
 
-    /// The first value as an unsigned integer, for the counters P1 sends as `00004`.
-    #[must_use]
-    pub fn as_u64(&self) -> Option<u64> {
-        self.as_str()?.parse().ok()
-    }
-
-    /// The first value as an exact decimal with its unit.
+    /// The `n`-th value as an exact decimal with its unit.
     ///
-    /// `123456.789*kWh` becomes 123 456 789 with a scaler of 0 in `Wh`: the SI prefix
-    /// goes into the scaler and the decimal point goes into the scaler, so the mantissa
-    /// stays an integer and nothing is rounded. A reading that a billing system will
-    /// subtract from next month's must not have been through a float on the way in.
+    /// `123456.789*kWh` becomes 123 456 789 `Wh` with a scaler of 0: the SI prefix and
+    /// the decimal point both go into the scaler, so nothing is rounded.
     #[must_use]
-    pub fn as_scaled(&self) -> Option<ScaledValue> {
-        let text = self.as_str()?;
-        let (number, unit_text) = match text.split_once('*') {
-            Some((n, u)) => (n, u),
-            None => (text, ""),
+    pub fn scaled(&self, n: usize) -> Option<ScaledValue> {
+        let text = self.value(n)?;
+        let (number, unit) = text.split_once('*').unwrap_or((text, ""));
+        parse_scaled(number, unit)
+    }
+
+    /// The `n`-th value as a timestamp: `YYMMDDhhmmssX`, where `X` is `S` in summer time
+    /// and `W` in winter. DSMR 3 meters send it without the `X`.
+    ///
+    /// P1 names no UTC offset, so the deviation of the result is *not specified*. The
+    /// clock status carries the daylight-saving bit, or is *not specified* without `X`.
+    #[must_use]
+    pub fn timestamp(&self, n: usize) -> Option<DateTime> {
+        parse_timestamp(self.value(n)?)
+    }
+
+    /// The reading of a gas, water or heat meter behind this one, and when it was taken.
+    ///
+    /// Reads both layouts: `0-n:24.2.1(time)(12785.123*m3)`, and the DSMR 3 one,
+    /// `0-n:24.3.0(time)(..)(..)(..)(0-n:24.2.1)(m3)` with the number on the next line.
+    #[must_use]
+    pub fn device_reading(&self) -> Option<(DateTime, ScaledValue)> {
+        let value = match (self.obis.c(), self.obis.d()) {
+            (24, 3) => parse_scaled(self.value(6)?, self.value(5)?)?,
+            _ => self.scaled(1)?,
         };
-        let (unit, prefix) = parse_unit(unit_text)?;
-        let (mantissa, decimals) = parse_decimal(number)?;
-        let scaler = i32::from(prefix).checked_sub(i32::from(decimals))?;
-        Some(ScaledValue::new(mantissa, i8::try_from(scaler).ok()?, unit))
-    }
-
-    /// The first value as a P1 timestamp: `YYMMDDhhmmssX`, where `X` is `S` in summer
-    /// time and `W` in winter.
-    ///
-    /// The flag is the only daylight-saving information P1 carries, and it is *not* a
-    /// UTC offset: it says which of the local zone's two offsets was in force. The
-    /// returned [`DateTime`] therefore has its deviation marked *not specified* and its
-    /// clock status carries the daylight-saving bit, which is exactly what the meter
-    /// said and no more. Inventing `+0100` or `+0200` here would be this crate guessing
-    /// the meter's time zone.
-    #[must_use]
-    pub fn as_timestamp(&self) -> Option<DateTime> {
-        parse_timestamp(self.as_str()?)
+        Some((self.timestamp(0)?, value))
     }
 
     /// The first value as a hex-encoded octet string, decoded into `out`.
@@ -197,14 +197,14 @@ impl<'a> Line<'a> {
     /// [`ErrorKind::InvalidValue`] when the value is not an even number of hex digits;
     /// [`ErrorKind::BufferTooSmall`] when `out` cannot hold the result.
     pub fn decode_hex(&self, out: &mut [u8]) -> Result<usize> {
-        let text = self.as_str().ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?;
+        let text = self.value(0).ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?;
         let bytes = text.as_bytes();
         if bytes.len() % 2 != 0 {
             return Err(Error::new(ErrorKind::InvalidValue, 0));
         }
         let n = bytes.len() / 2;
         if out.len() < n {
-            return Err(Error::new(ErrorKind::BufferTooSmall { needed: n - out.len() }, 0));
+            return Err(Error::new(ErrorKind::BufferTooSmall { needed: n }, 0));
         }
         for (i, pair) in bytes.chunks_exact(2).enumerate() {
             let hi = hex_digit(pair[0]).ok_or_else(|| Error::new(ErrorKind::InvalidValue, i * 2))?;
@@ -223,6 +223,14 @@ const fn hex_digit(b: u8) -> Option<u8> {
         b'A'..=b'F' => b - b'A' + 10,
         _ => return None,
     })
+}
+
+/// A decimal and its unit symbol, exactly.
+fn parse_scaled(number: &str, unit: &str) -> Option<ScaledValue> {
+    let (unit, prefix) = parse_unit(unit)?;
+    let (mantissa, decimals) = parse_decimal(number)?;
+    let scaler = i32::from(prefix).checked_sub(i32::from(decimals))?;
+    Some(ScaledValue::new(mantissa, i8::try_from(scaler).ok()?, unit))
 }
 
 /// A decimal string as (mantissa, digits after the point).
@@ -288,10 +296,10 @@ fn parse_unit(symbol: &str) -> Option<(Unit, i8)> {
     })
 }
 
-/// `YYMMDDhhmmssX` — the only date format P1 uses.
+/// `YYMMDDhhmmssX`, or `YYMMDDhhmmss` from a DSMR 3 meter.
 fn parse_timestamp(s: &str) -> Option<DateTime> {
     let b = s.as_bytes();
-    if b.len() != 13 {
+    if b.len() > 13 {
         return None;
     }
     let two = |i: usize| -> Option<u8> {
@@ -305,10 +313,11 @@ fn parse_timestamp(s: &str) -> Option<DateTime> {
         }
         Some(hi * 10 + lo)
     };
-    let daylight_saving = match b.get(12)? {
-        b'S' => true,
-        b'W' => false,
-        _ => return None,
+    let status = match b.get(12) {
+        Some(b'S') => ClockStatus(0x80),
+        Some(b'W') => ClockStatus(0x00),
+        Some(_) => return None,
+        None => ClockStatus::NOT_SPECIFIED,
     };
     // Two-digit years: the P1 port was specified in 2010 and these meters have a
     // twenty-year life, so the century is not in doubt. It is still an assumption, and
@@ -319,7 +328,7 @@ fn parse_timestamp(s: &str) -> Option<DateTime> {
     // applied, not what it was — so the deviation is "not specified", which COSEM can
     // say and a fabricated offset cannot be taken back.
     dt.deviation = DEVIATION_NOT_SPECIFIED;
-    dt.status = ClockStatus(if daylight_saving { 0x80 } else { 0x00 });
+    dt.status = status;
     Some(dt)
 }
 
@@ -335,21 +344,22 @@ pub enum Found<'a> {
     },
     /// No complete telegram yet.
     Incomplete {
-        /// How many leading bytes are certainly not part of any telegram.
-        ///
-        /// The same bound [`crate::transport::hdlc::Found`] provides and for the same
-        /// reason: without it a receive buffer grows without limit while a meter with a
-        /// loose connector emits fragments.
+        /// How many leading bytes the caller can drop: no telegram needs them. What is
+        /// left is never more than [`MAX_TELEGRAM`] bytes.
         discard: usize,
     },
 }
 
-/// Finds complete, checksum-valid telegrams in a byte stream.
+/// The longest telegram a [`TelegramReader`] waits for, in bytes.
 ///
-/// A P1 port emits one telegram a second, forever, and a reader that started in the
-/// middle of one has to find the start of the next. So this scans for `/`, looks for the
-/// `!` that closes the telegram, checks the CRC, and on failure resumes after that `/`
-/// rather than giving up — the same shape as [`crate::transport::hdlc::Framer`].
+/// A limit of this crate, not of DSMR; a telegram in the field is one to three
+/// kilobytes. It bounds what a caller holds when the closing `!` never comes.
+pub const MAX_TELEGRAM: usize = 8192;
+
+/// Finds complete telegrams in a byte stream and checks their checksum.
+///
+/// A telegram runs from a `/` to the next `!`. A candidate that fails is skipped and the
+/// search goes on behind it, in one pass over the input.
 ///
 /// ```
 /// use dlms_cosem_kit::transport::p1::{Found, TelegramReader};
@@ -361,12 +371,12 @@ pub enum Found<'a> {
 /// stream.push_str(&format!("{:04X}\r\n", dlms_cosem_kit::transport::p1::crc16(body.as_bytes())));
 ///
 /// let mut reader = TelegramReader::new();
-/// let Found::Telegram { telegram, .. } = reader.next_telegram(stream.as_bytes())? else {
+/// let Found::Telegram { telegram, .. } = reader.next_telegram(stream.as_bytes()) else {
 ///     panic!("a complete telegram");
 /// };
 /// assert_eq!(telegram.manufacturer(), Some("XMX"));
 /// let energy = telegram.get(Obis::new(1, 0, 1, 8, 1, 255)).unwrap();
-/// let value = energy.as_scaled().unwrap();
+/// let value = energy.scaled(0).unwrap();
 /// assert_eq!((value.value, value.scaler), (123_456, 0));   // exactly 123456 Wh
 /// # Ok(())
 /// # }
@@ -392,10 +402,8 @@ impl TelegramReader {
 
     /// A reader that also accepts a telegram carrying no checksum at all.
     ///
-    /// DSMR 2.x and 3.x meters end their telegrams with a bare `!`. Accepting that is
-    /// necessary to read them and is a deliberate loss of the only integrity check the
-    /// format has, so it is a separate constructor rather than a fallback: a caller that
-    /// reaches for it has said which meters it is talking to.
+    /// DSMR 2.x and 3.x meters end their telegrams with a bare `!`. Nothing then detects
+    /// a damaged reading, so use this only for those meters.
     #[must_use]
     pub const fn without_checksum() -> Self {
         Self { discarded: 0, require_checksum: false }
@@ -410,94 +418,98 @@ impl TelegramReader {
 
     /// Find the next telegram in `buf`.
     ///
-    /// # Errors
-    /// Never: a malformed candidate is discarded rather than reported, which is what a
-    /// reader on a continuous stream has to do. The signature keeps the `Result` so a
-    /// future policy does not break callers.
-    pub fn next_telegram<'b>(&mut self, buf: &'b [u8]) -> Result<Found<'b>> {
-        let mut first_incomplete: Option<usize> = None;
-        let mut start = 0usize;
+    /// Drop the `consumed` or `discard` bytes before the next call.
+    pub fn next_telegram<'b>(&mut self, buf: &'b [u8]) -> Found<'b> {
+        // No data line starts with `/`, so a `/` at the start of a line begins a telegram
+        // and ends the hope for the one before it. After a lost line end the start is in
+        // the middle of a line, so the last `/` of any kind is the second choice.
+        let mut line: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        let mut previous = b'\n';
 
-        while start < buf.len() {
-            let Some(rel) = buf.get(start..).and_then(|s| s.iter().position(|b| *b == b'/')) else {
-                break;
-            };
-            let from = start.saturating_add(rel);
-            let candidate = buf.get(from..).unwrap_or(&[]);
-            match self.parse(candidate) {
-                Ok(Some((telegram, used))) => {
-                    self.discarded = self.discarded.saturating_add(from);
-                    return Ok(Found::Telegram { telegram, consumed: from.saturating_add(used) });
+        for (at, byte) in buf.iter().copied().enumerate() {
+            if byte == b'/' {
+                if previous == b'\n' {
+                    line = Some(at);
                 }
-                // Nothing wrong with it yet — the `!` has not arrived.
-                Ok(None) => {
-                    if first_incomplete.is_none() {
-                        first_incomplete = Some(from);
+                last = Some(at);
+            } else if byte == b'!' {
+                let second = last.filter(|_| last != line);
+                for from in [line, second].into_iter().flatten() {
+                    match self.parse(buf, from, at) {
+                        Candidate::Whole(telegram, consumed) => {
+                            self.discarded = self.discarded.saturating_add(from);
+                            return Found::Telegram { telegram, consumed };
+                        }
+                        Candidate::Partial => return self.incomplete(from),
+                        Candidate::Broken => {}
                     }
-                    start = from.saturating_add(1);
                 }
-                // A bad checksum or a malformed telegram: this `/` did not begin one.
-                Err(()) => start = from.saturating_add(1),
+                (line, last) = (None, None);
             }
+            previous = byte;
         }
 
-        let discard = first_incomplete.unwrap_or(buf.len());
+        let oldest = buf.len().saturating_sub(MAX_TELEGRAM);
+        let held = line.filter(|at| *at >= oldest).or(last.filter(|at| *at >= oldest));
+        self.incomplete(held.unwrap_or(buf.len()))
+    }
+
+    fn incomplete<'b>(&mut self, discard: usize) -> Found<'b> {
         self.discarded = self.discarded.saturating_add(discard);
-        Ok(Found::Incomplete { discard })
+        Found::Incomplete { discard }
     }
 
-    /// `Ok(Some(..))` a valid telegram, `Ok(None)` not finished yet, `Err(())` broken.
-    #[allow(clippy::result_unit_err, reason = "a private tri-state; the public error is Found")]
-    fn parse<'b>(&self, buf: &'b [u8]) -> core::result::Result<Option<(Telegram<'b>, usize)>, ()> {
-        // The whole telegram must be valid UTF-8 to be text at all, and P1 is ASCII.
-        let text = core::str::from_utf8(buf).map_err(|_| ())?;
-        if !text.starts_with('/') {
-            return Err(());
+    /// Judge the bytes from the `/` at `from` to the `!` at `bang`.
+    fn parse<'b>(&self, buf: &'b [u8], from: usize, bang: usize) -> Candidate<'b> {
+        let end = bang.saturating_add(1);
+        let (Some(checked), Some(after)) = (buf.get(from..end), buf.get(end..)) else {
+            return Candidate::Broken;
+        };
+        // Room for the checksum and the line end behind it.
+        if checked.len().saturating_add(6) > MAX_TELEGRAM {
+            return Candidate::Broken;
         }
-        let Some(bang) = text.find('!') else { return Ok(None) };
+        let Some(head) =
+            core::str::from_utf8(checked).ok().and_then(|t| t.strip_prefix('/')?.strip_suffix('!'))
+        else {
+            return Candidate::Broken;
+        };
 
-        // The checksum covers `/` through `!` inclusive — every CR and LF included. A
-        // parser that trims first gets a mismatch it cannot explain.
-        let checked = text.get(..=bang).ok_or(())?;
-        let after = text.get(bang + 1..).ok_or(())?;
-
-        let used = if self.require_checksum {
-            // Four hexadecimal characters, MSB first. Fewer than four have arrived means
-            // the telegram is still coming, not that it is broken — the distinction is
-            // the whole reason this returns three states rather than a `Result`.
-            let Some(printed) = after.get(..4) else { return Ok(None) };
-            if !printed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(());
+        let digits = after.iter().take(4).take_while(|b| b.is_ascii_hexdigit()).count();
+        if self.require_checksum {
+            if digits < 4 {
+                return if digits == after.len() { Candidate::Partial } else { Candidate::Broken };
             }
-            let expected = u16::from_str_radix(printed, 16).map_err(|_| ())?;
-            if expected != crc16(checked.as_bytes()) {
-                return Err(());
+            let printed =
+                after.iter().take(4).fold(0u16, |crc, b| (crc << 4) | u16::from(hex_digit(*b).unwrap_or(0)));
+            if printed != crc16(checked) {
+                return Candidate::Broken;
             }
-            bang + 5
-        } else {
-            // A telegram with no checksum ends at the `!`; anything after it is the next
-            // one, or a checksum this reader was told to ignore.
-            let has_checksum = after.get(..4).is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()));
-            if has_checksum { bang + 5 } else { bang + 1 }
-        };
+        }
+        let checksum = if digits == 4 { 4 } else { 0 };
 
-        // The checksum is the completeness signal, not the newline after it: a telegram
-        // whose CRC verifies is whole. The terminating CR LF is consumed when it is there
-        // so the caller is left at the next `/`, and not waited for when it is not —
-        // some meters omit it, and waiting would stall on a telegram already in hand.
-        let used = match text.as_bytes().get(used..) {
-            Some([b'\r', b'\n', ..]) => used.saturating_add(2),
-            Some([b'\n', ..]) => used.saturating_add(1),
-            _ => used,
+        // The checksum completes the telegram. Some meters send no line end behind it, so
+        // it is taken when it is there and not waited for.
+        let line_end = match after.get(checksum..) {
+            Some([b'\r', b'\n', ..]) => 2,
+            Some([b'\n', ..]) => 1,
+            _ => 0,
         };
-
-        let head = checked.get(1..bang).ok_or(())?;
-        let (identification, body) = match head.find('\n') {
-            Some(at) => (head.get(..at).ok_or(())?.trim_end(), head.get(at + 1..).ok_or(())?),
-            None => (head.trim_end(), ""),
-        };
-        Ok(Some((Telegram { identification, body }, used)))
+        let (identification, body) = head.split_once('\n').unwrap_or((head, ""));
+        let telegram = Telegram { identification: identification.trim_end(), body };
+        Candidate::Whole(telegram, end.saturating_add(checksum).saturating_add(line_end))
     }
+}
+
+/// What the bytes between a `/` and a `!` turned out to be.
+enum Candidate<'a> {
+    /// A telegram, and the offset just behind it.
+    Whole(Telegram<'a>, usize),
+    /// The checksum has not arrived completely.
+    Partial,
+    /// Not a telegram.
+    Broken,
 }
 
 #[cfg(test)]
@@ -505,20 +517,12 @@ mod tests {
     use super::*;
     use alloc::format;
     use alloc::string::String;
+    use alloc::vec::Vec;
 
     /// The DSMR 5.0.2 example telegram, transcribed from the printed standard.
     ///
-    /// Its **structure** is third-party: the line set, the value formats, the two-value
-    /// gas line and the event log with an OBIS code inside a value all come from the
-    /// specification rather than from anyone here. Its **checksum** is not: the CRC
-    /// printed alongside it (`EF2F`) cannot be reproduced from the printed characters —
-    /// the document is a word-processor rendering and its line breaks are not the
-    /// telegram's — so this test computes the checksum rather than quoting one.
-    ///
-    /// That distinction is the point. [`crc16`] itself is checked against CRC-16/ARC's
-    /// published check value, which nobody here chose; the telegram exercises the
-    /// grammar. Quoting `EF2F` and adjusting the text until it matched would have proved
-    /// only that the text had been adjusted.
+    /// The printed checksum (`EF2F`) does not fit the printed text, whose line breaks are not
+    /// the telegram's. So it is computed here, and [`crc16`] has a published check value.
     const DSMR_5_BODY: &str = concat!(
         "/ISk5\\2MT382-1000\r\n",
         "\r\n",
@@ -561,6 +565,7 @@ mod tests {
 
     /// And it is *not* HDLC's frame check sequence. Two CRCs in one crate is exactly the
     /// situation where one gets used for the other.
+    #[cfg(feature = "hdlc")]
     #[test]
     fn the_two_checksums_in_this_crate_are_different_functions() {
         assert_ne!(crc16(b"123456789"), crate::transport::hdlc::fcs16(b"123456789"));
@@ -571,7 +576,7 @@ mod tests {
     fn the_specifications_example_telegram_parses() {
         let stream = dsmr_5();
         let mut reader = TelegramReader::new();
-        let Found::Telegram { telegram, consumed } = reader.next_telegram(stream.as_bytes()).unwrap() else {
+        let Found::Telegram { telegram, consumed } = reader.next_telegram(stream.as_bytes()) else {
             panic!("the example telegram must parse")
         };
         assert_eq!(consumed, stream.len());
@@ -579,26 +584,26 @@ mod tests {
         assert_eq!(telegram.manufacturer(), Some("ISk"));
 
         // Every line parses, and there are as many as were sent.
-        let lines: alloc::vec::Vec<_> = telegram.lines().map(|l| l.unwrap()).collect();
+        let lines: Vec<_> = telegram.lines().map(|l| l.unwrap()).collect();
         assert_eq!(lines.len(), 23);
 
         // A reading, exact: 123456.789 kWh is 123 456 789 Wh and not a float.
         let energy = telegram.get(Obis::new(1, 0, 1, 8, 1, 255)).unwrap();
-        let v = energy.as_scaled().unwrap();
+        let v = energy.scaled(0).unwrap();
         assert_eq!(v.value, 123_456_789);
         assert_eq!(v.scaler, 0);
         assert_eq!(v.unit, Unit::WATT_HOUR);
 
         // A power in kW keeps its three decimals the same way.
         let power = telegram.get(Obis::new(1, 0, 1, 7, 0, 255)).unwrap();
-        assert_eq!(power.as_scaled().unwrap(), ScaledValue::new(1193, 0, Unit::WATT));
+        assert_eq!(power.scaled(0).unwrap(), ScaledValue::new(1193, 0, Unit::WATT));
 
         // A counter.
-        assert_eq!(telegram.get(Obis::new(0, 0, 96, 7, 21, 255)).unwrap().as_u64(), Some(4));
+        assert_eq!(telegram.get(Obis::new(0, 0, 96, 7, 21, 255)).unwrap().integer(0), Some(4));
 
         // A timestamp, with the daylight-saving flag and no invented offset.
         let clock = telegram.get(Obis::new(0, 0, 1, 0, 0, 255)).unwrap();
-        let ts = clock.as_timestamp().unwrap();
+        let ts = clock.timestamp(0).unwrap();
         assert_eq!((ts.year, ts.month, ts.day_of_month), (2010, 12, 9));
         assert_eq!((ts.hour, ts.minute, ts.second), (11, 30, 20));
         assert_eq!(ts.deviation, DEVIATION_NOT_SPECIFIED, "P1 carries no UTC offset");
@@ -633,12 +638,12 @@ mod tests {
             "(////////////W)",  // '/' is 47 — just below '0', which `checked_sub` caught
         ] {
             let line = Line { obis: Obis::new(0, 0, 1, 0, 0, 255), raw };
-            assert_eq!(line.as_timestamp(), None, "{raw} is not a timestamp");
+            assert_eq!(line.timestamp(0), None, "{raw} is not a timestamp");
         }
 
         // The boundary the guard actually defends: '9' is the last digit that works.
         let good = Line { obis: Obis::new(0, 0, 1, 0, 0, 255), raw: "(991231235959W)" };
-        let ts = good.as_timestamp().expect("all nines is a real timestamp");
+        let ts = good.timestamp(0).expect("all nines is a real timestamp");
         assert_eq!((ts.year, ts.month, ts.day_of_month), (2099, 12, 31));
         assert_eq!((ts.hour, ts.minute, ts.second), (23, 59, 59));
     }
@@ -648,19 +653,16 @@ mod tests {
     fn a_line_with_several_values_keeps_them_all() {
         let stream = dsmr_5();
         let mut reader = TelegramReader::new();
-        let Found::Telegram { telegram, .. } = reader.next_telegram(stream.as_bytes()).unwrap() else {
-            panic!()
-        };
+        let Found::Telegram { telegram, .. } = reader.next_telegram(stream.as_bytes()) else { panic!() };
         let gas = telegram.get(Obis::new(0, 1, 24, 2, 1, 255)).unwrap();
-        let values: alloc::vec::Vec<_> = gas.values().collect();
+        let values: Vec<_> = gas.values().collect();
         assert_eq!(values, ["101209112500W", "12785.123*m3"]);
-        assert_eq!(gas.as_timestamp().unwrap().year, 2010);
+        assert_eq!(gas.timestamp(0).unwrap().year, 2010);
         // The reading is the *second* value, so a parser that only looks at the first
         // reports a gas meter that reads zero.
-        assert_eq!(
-            Line { obis: gas.obis, raw: "(12785.123*m3)" }.as_scaled(),
-            Some(ScaledValue::new(12_785_123, -3, Unit::CUBIC_METRE))
-        );
+        let volume = ScaledValue::new(12_785_123, -3, Unit::CUBIC_METRE);
+        assert_eq!(gas.scaled(1), Some(volume));
+        assert_eq!(gas.device_reading(), Some((gas.timestamp(0).unwrap(), volume)));
     }
 
     /// An event log puts an OBIS code *inside* a value. Splitting on `:` or `.` instead
@@ -672,10 +674,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(line.obis, Obis::new(1, 0, 99, 97, 0, 255));
-        let values: alloc::vec::Vec<_> = line.values().collect();
+        let values: Vec<_> = line.values().collect();
         assert_eq!(values.len(), 6);
         assert_eq!(values[1], "0-0:96.7.19");
-        assert_eq!(line.as_u64(), Some(2), "the first value is the number of entries");
+        assert_eq!(line.integer(0), Some(2), "the first value is the number of entries");
     }
 
     #[test]
@@ -685,15 +687,7 @@ mod tests {
         let at = stream.windows(6).position(|w| w == b"123456").unwrap();
         stream[at] = b'9';
         let mut reader = TelegramReader::new();
-        assert!(matches!(
-            reader.next_telegram(&stream).unwrap(),
-            Found::Incomplete { .. } | Found::Telegram { .. }
-        ));
-        // Specifically: it must not be returned as a telegram.
-        assert!(
-            !matches!(reader.next_telegram(&stream).unwrap(), Found::Telegram { .. }),
-            "a telegram whose checksum fails must not be handed over as a reading"
-        );
+        assert_eq!(reader.next_telegram(&stream), Found::Incomplete { discard: stream.len() });
     }
 
     #[test]
@@ -706,16 +700,13 @@ mod tests {
         let complete_at = bytes.len() - 2;
         for cut in 1..complete_at {
             assert_eq!(
-                reader.next_telegram(bytes.get(..cut).unwrap()).unwrap(),
+                reader.next_telegram(bytes.get(..cut).unwrap()),
                 Found::Incomplete { discard: 0 },
                 "a telegram cut at {cut} must be waited for, not rejected or discarded"
             );
         }
-        assert!(matches!(
-            reader.next_telegram(bytes.get(..complete_at).unwrap()).unwrap(),
-            Found::Telegram { .. }
-        ));
-        assert!(matches!(reader.next_telegram(bytes).unwrap(), Found::Telegram { .. }));
+        assert!(matches!(reader.next_telegram(bytes.get(..complete_at).unwrap()), Found::Telegram { .. }));
+        assert!(matches!(reader.next_telegram(bytes), Found::Telegram { .. }));
     }
 
     /// A reader that started mid-telegram has to find the start of the next one, and a
@@ -726,7 +717,7 @@ mod tests {
         let mut stream = String::from("6.666*kW)\r\n!ABCD\r\n"); // the tail of a previous one
         stream.push_str(&one);
         let mut reader = TelegramReader::new();
-        let Found::Telegram { telegram, consumed } = reader.next_telegram(stream.as_bytes()).unwrap() else {
+        let Found::Telegram { telegram, consumed } = reader.next_telegram(stream.as_bytes()) else {
             panic!("the whole telegram behind the fragment must be found")
         };
         assert_eq!(telegram.manufacturer(), Some("ISk"));
@@ -739,12 +730,10 @@ mod tests {
         let mut stream = dsmr_5();
         stream.push_str(&dsmr_5());
         let mut reader = TelegramReader::new();
-        let Found::Telegram { consumed, .. } = reader.next_telegram(stream.as_bytes()).unwrap() else {
-            panic!()
-        };
+        let Found::Telegram { consumed, .. } = reader.next_telegram(stream.as_bytes()) else { panic!() };
         assert_eq!(consumed, stream.len() / 2, "the first telegram ends where the second begins");
         let rest = stream.as_bytes().get(consumed..).unwrap();
-        assert!(matches!(reader.next_telegram(rest).unwrap(), Found::Telegram { .. }));
+        assert!(matches!(reader.next_telegram(rest), Found::Telegram { .. }));
     }
 
     /// DSMR 2.x and 3.x meters send no checksum. Reading them is a deliberate choice with
@@ -752,12 +741,9 @@ mod tests {
     #[test]
     fn a_telegram_with_no_checksum_needs_a_reader_that_says_so() {
         let stream = "/KMP5 KAM\r\n\r\n1-0:1.8.1(000123.456*kWh)\r\n!\r\n";
-        assert!(matches!(
-            TelegramReader::new().next_telegram(stream.as_bytes()).unwrap(),
-            Found::Incomplete { .. }
-        ));
+        assert!(matches!(TelegramReader::new().next_telegram(stream.as_bytes()), Found::Incomplete { .. }));
         let Found::Telegram { telegram, .. } =
-            TelegramReader::without_checksum().next_telegram(stream.as_bytes()).unwrap()
+            TelegramReader::without_checksum().next_telegram(stream.as_bytes())
         else {
             panic!("the unchecked reader accepts it")
         };
@@ -790,15 +776,114 @@ mod tests {
         assert!(summer.status.daylight_saving_active());
         assert_eq!((summer.year, summer.month, summer.day_of_month), (2023, 7, 4));
         assert!(parse_timestamp("2307041200000").is_none(), "the flag must be S or W");
-        assert!(parse_timestamp("23070412000").is_none(), "and the length is fixed");
+        assert!(parse_timestamp("23070412000").is_none(), "eleven digits are too few");
     }
 
-    /// 003-checked-clock-and-links/SR-005: digits that name no instant are no timestamp.
+    /// Digits that name no instant are no timestamp.
     #[test]
     fn an_impossible_date_is_no_timestamp() {
         for raw in ["101309112500W", "100231112500W", "230229000000W", "101209240000W", "101209116000W"] {
             assert!(parse_timestamp(raw).is_none(), "{raw}");
         }
         assert!(parse_timestamp("240229000000W").is_some(), "2024 is a leap year");
+    }
+
+    fn telegram(body: &str) -> Vec<u8> {
+        format!("{body}{:04X}\r\n", crc16(body.as_bytes())).into_bytes()
+    }
+
+    #[test]
+    fn a_whole_telegram_is_read_whatever_follows_it() {
+        let mut stream = dsmr_5().into_bytes();
+        let whole = stream.len();
+        stream.extend_from_slice(&[0xFF, 0x80]);
+        assert!(matches!(
+            TelegramReader::new().next_telegram(&stream),
+            Found::Telegram { consumed, .. } if consumed == whole
+        ));
+    }
+
+    #[test]
+    fn a_telegram_behind_a_damaged_one_is_read() {
+        let good = telegram("/KFM5KAIFA\r\n\r\n1-0:1.8.1(000001.000*kWh)\r\n!");
+        let mut flipped = dsmr_5().into_bytes();
+        flipped[40] ^= 0x01;
+        let mut binary = dsmr_5().into_bytes();
+        binary[40] = 0xFF;
+        // Cut in the middle of a line, so the next `/` does not start one.
+        let cut = dsmr_5().into_bytes()[..100].to_vec();
+        for damaged in [flipped, binary, cut] {
+            let mut stream = damaged.clone();
+            stream.extend_from_slice(&good);
+            let mut reader = TelegramReader::new();
+            let Found::Telegram { telegram, consumed } = reader.next_telegram(&stream) else {
+                panic!("the good telegram must be found")
+            };
+            assert_eq!(telegram.identification, "KFM5KAIFA");
+            assert_eq!(consumed, stream.len());
+            assert_eq!(reader.discarded(), damaged.len());
+        }
+    }
+
+    /// Two megabytes with no end: what the caller holds stays bounded.
+    #[test]
+    fn a_telegram_that_never_ends_is_dropped() {
+        let mut reader = TelegramReader::new();
+        let mut held: Vec<u8> = b"/".to_vec();
+        for _ in 0..2048 {
+            held.extend_from_slice(&[b'A'; 1024]);
+            let Found::Incomplete { discard } = reader.next_telegram(&held) else {
+                panic!("no telegram here")
+            };
+            held.drain(..discard);
+            assert!(held.len() <= MAX_TELEGRAM);
+        }
+        assert_eq!(reader.discarded(), 1 + 2048 * 1024 - held.len());
+
+        // And the next good telegram is read.
+        held.extend_from_slice(b"\r\n");
+        held.extend_from_slice(dsmr_5().as_bytes());
+        assert!(matches!(reader.next_telegram(&held), Found::Telegram { .. }));
+    }
+
+    /// Every `/` is a possible start. Checking each against the same `!` would read this
+    /// input a million times over; the test would not finish.
+    #[test]
+    fn many_starts_cost_one_pass() {
+        for start in ["/", "/\n", "\n/"] {
+            let mut stream = start.repeat(1_000_000).into_bytes();
+            stream.extend_from_slice(b"!0000\r\n");
+            let len = stream.len();
+            assert_eq!(TelegramReader::new().next_telegram(&stream), Found::Incomplete { discard: len });
+        }
+    }
+
+    /// The gas lines of a DSMR 3 meter: the number is on a line of its own, its unit in
+    /// the line before, and the time has no season.
+    #[test]
+    fn a_dsmr_3_gas_reading_continues_on_the_next_line() {
+        let stream = "/KMP5 KA6U001585575011\r\n\r\n0-1:24.1.0(3)\r\n\
+            0-1:24.3.0(121030140000)(00)(60)(1)(0-1:24.2.1)(m3)\r\n(00024.123)\r\n0-1:24.4.0(1)\r\n!\r\n";
+        let mut reader = TelegramReader::without_checksum();
+        let Found::Telegram { telegram, .. } = reader.next_telegram(stream.as_bytes()) else {
+            panic!("a telegram")
+        };
+        assert_eq!(telegram.lines().collect::<Result<Vec<_>>>().unwrap().len(), 3);
+
+        let gas = telegram.get(Obis::new(0, 1, 24, 3, 0, 255)).unwrap();
+        let (time, volume) = gas.device_reading().unwrap();
+        assert_eq!((time.year, time.month, time.day_of_month, time.hour), (2012, 10, 30, 14));
+        assert_eq!(time.status, ClockStatus::NOT_SPECIFIED);
+        assert_eq!(volume, ScaledValue::new(24_123, -3, Unit::CUBIC_METRE));
+    }
+
+    #[test]
+    fn a_continuation_with_no_line_before_it_is_an_error() {
+        let stream = "/KMP5\r\n\r\n(00024.123)\r\n!\r\n";
+        let mut reader = TelegramReader::without_checksum();
+        let Found::Telegram { telegram, .. } = reader.next_telegram(stream.as_bytes()) else {
+            panic!("a telegram")
+        };
+        assert!(telegram.lines().next().unwrap().is_err());
     }
 }

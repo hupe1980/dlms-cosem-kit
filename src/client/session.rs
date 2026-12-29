@@ -1,23 +1,28 @@
 //! The client session.
 
+use core::fmt;
+
+use super::Notification;
 use crate::acse::{
     Aare, Aarq, ApplicationContext, AssociationResult, AuthMechanism, Diagnostic, Referencing, ReleaseReason,
-    ReleaseResponseReason, Rlrq,
+    ReleaseResponseReason, Rlre, Rlrq,
 };
 use crate::axdr::Data;
-use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, SliceWriter, Writer};
+use crate::codec::{Decode, Encode, Error, ErrorKind, Result, SliceWriter, Writer};
 use crate::cosem::InterfaceClass;
 use crate::obis::Obis;
+use crate::security::keys::Wiped;
 use crate::security::wrap::{Incoming, Outgoing, protect_apdu, unprotect_apdu, unprotect_apdu_in_place};
 use crate::security::{
-    CryptoProvider, InvocationCounter, Protector, ReplayWindow, SecurityPolicy, SystemTitle,
+    Authentication, CryptoProvider, Key, Protector, ReplayWindow, SecurityPolicy, SystemTitle,
+    check_association,
 };
 use crate::xdlms::{
-    AccessRequestSpecification, ActionRequest, Apdu, ApduTag, AttributeDescriptor,
+    AccessRequestSpecification, ActionRequest, ActionResponse, Apdu, ApduTag, AttributeDescriptor,
     AttributeDescriptorWithSelection, Conformance, DataAccessResult, DataBlockSA, ExceptionResponse,
     GbtAction, GbtRecvCursor, GeneralBlockTransfer, GetDataResult, GetRequest, GetResponse, InitiateRequest,
-    InitiateResponse, InvokeId, List, LongInvokeId, MethodDescriptor, Protection, SelectiveAccess,
-    SetRequest, SetResponse,
+    InitiateResponse, InvokeId, List, LongInvokeId, MethodDescriptor, SelectiveAccess, SetRequest,
+    SetResponse,
 };
 
 /// The APDUs a client accepts from a server with no protection on them, even in a
@@ -32,8 +37,8 @@ use crate::xdlms::{
 /// an unauthenticated one.
 const PLAIN_FROM_SERVER: &[ApduTag] = &[ApduTag::Aare, ApduTag::ReleaseResponse, ApduTag::ExceptionResponse];
 
-/// What the AARE's user information may be when the association is not ciphered.
-const PLAIN_INITIATE: &[ApduTag] = &[ApduTag::InitiateResponse, ApduTag::ConfirmedServiceError];
+/// The bytes of a challenge this client sends.
+const CHALLENGE_LEN: usize = 16;
 
 /// What the session is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,16 +73,12 @@ pub enum AssociationStep {
         /// Why.
         diagnostic: Diagnostic,
     },
-    /// The server answered the AARQ with an exception rather than an AARE, so the
-    /// association was never attempted.
+    /// The server answered the AARQ with an exception, so there is no association.
     ///
-    /// The case worth acting on is `invocation-counter-error`: it carries the counter
-    /// the server expects next, and a client whose stored value went stale — a restart
-    /// from a backup, most often — can move to it with
-    /// [`ClientSession::set_invocation_counter`] and associate again. The exception is
-    /// unprotected and anyone can forge one, so the value is *reported* rather than
-    /// applied: moving a counter is the caller's decision because moving it backwards
-    /// burns the key.
+    /// `invocation-counter-error` names the counter the server expects next. A client whose
+    /// stored value went stale moves on with [`CryptoProvider::advance_counter_to`] and
+    /// associates again. Nothing is applied by itself, because anyone can forge an exception:
+    /// a forged one could make the client spend its whole counter range.
     Exception(ExceptionResponse),
 }
 
@@ -133,8 +134,8 @@ pub enum Response<'a> {
     ActionResult {
         /// Whether the method ran.
         result: crate::xdlms::ActionResult,
-        /// What it returned, if anything.
-        value: Option<Data<'a>>,
+        /// What it returned, if anything, or why the server will not say.
+        value: Option<core::result::Result<Data<'a>, DataAccessResult>>,
     },
     /// The server refused the APDU itself.
     Exception(ExceptionResponse),
@@ -159,6 +160,41 @@ pub enum Response<'a> {
         /// How many blocks the server will take before it acknowledges again.
         window: u8,
     },
+    /// An answer to something no longer asked: a late reply to a request that was given
+    /// up, or a repeated block. The request in flight is untouched; receive again.
+    ///
+    /// An unprotected notification in a ciphered association is reported this way too,
+    /// because nothing says who sent it, and so is a short-name information report.
+    Stale,
+    /// Something the server sent without being asked. The request in flight is untouched;
+    /// receive again.
+    Notification(Notification<'a>),
+}
+
+/// The service a request belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Service {
+    Get,
+    Set,
+    Action,
+    Access,
+    #[cfg(feature = "sn")]
+    Read,
+    #[cfg(feature = "sn")]
+    Write,
+}
+
+/// The request in flight. A reply that does not match every part of it answers something
+/// else.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    service: Service,
+    /// Short or long. The short-name services carry none, and it is zero.
+    invoke_id: u32,
+    /// The request block the server must acknowledge; zero when the request went whole.
+    sent: u32,
+    /// The result block the server must send next.
+    wanted: u32,
 }
 
 /// A general-block-transfer acknowledgement, ready to send.
@@ -188,62 +224,43 @@ impl GbtAck {
 /// How the client identifies itself and what it demands.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// The client service access point: 0x10 public, 0x20 reader, 0x30 management.
-    pub client_sap: u8,
-    /// The client's system title. Required for GMAC authentication and for any
-    /// ciphered association, because it is half of every nonce the client sends under.
+    /// The client's system title. Required for a ciphered association and for HLS.
     pub system_title: Option<SystemTitle>,
-    /// Which authentication mechanism to propose.
-    pub mechanism: AuthMechanism,
-    /// The low-level-security password, or the high-level-security shared secret.
-    pub password: Option<crate::security::Secret>,
-    /// What protection to apply.
+    /// How the client proves who it is, with its password if it has one.
+    pub authentication: Authentication,
+    /// What protection to apply and to demand.
     ///
-    /// Set `dedicated` to propose a dedicated-key association; the key itself comes from
-    /// the provider, and an association is refused rather than opened if the provider
-    /// has none.
+    /// With [`SecurityPolicy::with_dedicated`] each association gets a key of its own, made
+    /// from [`CryptoProvider::random`].
     pub security: SecurityPolicy,
-    /// The largest APDU the client will accept.
+    /// The largest APDU the client accepts; zero for no limit.
     pub max_pdu_size: u16,
     /// What the client proposes it can do.
     pub conformance: Conformance,
     /// How objects are addressed.
     pub referencing: Referencing,
-    /// How long a challenge to send. The Blue Book allows eight to sixty-four bytes;
-    /// shorter is weaker and there is no reason to go below sixteen.
-    pub challenge_len: usize,
-    /// The last invocation counter this client used before it started.
-    ///
-    /// Zero is right only for a client that has never sent under these keys. Restarting
-    /// from zero against an unchanged key reuses every nonce it used before, and a
-    /// repeated GCM nonce leaks the authentication subkey. Persist
-    /// [`ClientSession::invocation_counter`] and restore it here.
-    pub invocation_counter: u32,
+    /// The association object that answers the HLS challenge: the current association,
+    /// `0.0.40.0.0.255`, unless a meter wants it named by its own instance.
+    pub association: Obis,
     /// How far out of order the server's invocation counters may arrive.
     ///
-    /// Zero — strictly increasing — is right for HDLC and TCP.
+    /// Zero, strictly increasing, is right for HDLC and TCP.
     pub replay_window: u32,
-    /// How many general-block-transfer blocks this client takes before it acknowledges,
-    /// announced to the server in every acknowledgement. Clamped to `1..=63`.
-    ///
-    /// Larger windows cost fewer round trips on a slow link and need nothing more: the
-    /// blocks land in the caller's buffer whatever the window.
+    /// How many general-block-transfer blocks this client takes before it acknowledges.
+    /// Clamped to `1..=63`. Larger windows cost fewer round trips.
     pub gbt_window: u8,
 }
 
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
-            client_sap: 0x10,
             system_title: None,
-            mechanism: AuthMechanism::None,
-            password: None,
+            authentication: Authentication::None,
             security: SecurityPolicy::NONE,
             max_pdu_size: 1024,
             conformance: Conformance::CLIENT_DEFAULT,
             referencing: Referencing::LogicalName,
-            challenge_len: 16,
-            invocation_counter: 0,
+            association: Obis::new(0, 0, 40, 0, 0, 255),
             replay_window: 0,
             gbt_window: 4,
         }
@@ -255,30 +272,23 @@ impl Default for ClientConfig {
 /// `N` is the scratch buffer the session uses to build an APDU before protecting it.
 /// It must be at least as large as the largest APDU the client sends; 1024 covers
 /// every request that is not a block transfer.
-#[derive(Debug)]
 pub struct ClientSession<P, const N: usize = 1024> {
     config: ClientConfig,
     protector: Protector<P>,
     state: SessionState,
     invoke_id: u8,
-    /// The invoke id of the request whose response has not arrived yet.
-    ///
-    /// A `get-request-next` continues an outstanding request and must carry *its* invoke
-    /// id: a fresh one names a different invocation, and a server that checks will
-    /// refuse it while a server that does not will answer a block of the wrong thing.
-    outstanding: Option<InvokeId>,
-    invocation_counter: InvocationCounter,
+    long_invoke_id: u32,
+    pending: Option<Pending>,
     /// Which of the server's invocation counters have already been spent.
     peer_replay: ReplayWindow,
     negotiated: Option<InitiateResponse>,
     server_system_title: Option<SystemTitle>,
-    client_challenge: [u8; 64],
-    client_challenge_len: usize,
+    client_challenge: [u8; CHALLENGE_LEN],
     server_challenge: [u8; 64],
     server_challenge_len: usize,
     /// A response arriving as general block transfer, gathering in the caller's buffer.
     gbt_rx: Option<GbtRecvCursor>,
-    scratch: [u8; N],
+    scratch: Wiped<N>,
 }
 
 /// What one general-block-transfer APDU came to.
@@ -289,32 +299,62 @@ enum GbtStep {
     Complete(core::ops::Range<usize>),
 }
 
+impl<P, const N: usize> fmt::Debug for ClientSession<P, N> {
+    /// Never a buffer or a challenge.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientSession")
+            .field("config", &self.config)
+            .field("state", &self.state)
+            .field("server_system_title", &self.server_system_title)
+            .field("negotiated", &self.negotiated)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
-    /// A session that will use `provider` for cryptography.
-    pub fn new(config: ClientConfig, provider: P) -> Self {
-        // Before the association is open there is no dedicated key at either end, so the
-        // protector starts on the global key set and is switched over in
-        // `handle_associate_response`.
-        let policy = config.security.global();
-        let invocation_counter = InvocationCounter::new(config.invocation_counter);
+    /// A session that uses `provider` for cryptography.
+    ///
+    /// # Errors
+    /// When no association could work under `config`. [`ErrorKind::InvalidValue`]: an empty
+    /// password, or HLS or protection without a system title or an authentication key.
+    /// [`ErrorKind::Unsupported`]: HLS over short names, short names without the `sn`
+    /// feature, the broadcast key set, or encryption without authentication.
+    pub fn new(config: ClientConfig, provider: P) -> Result<Self> {
+        check_association(
+            config.system_title,
+            &config.authentication,
+            config.security,
+            config.referencing,
+            &provider,
+        )?;
         let peer_replay = ReplayWindow::new(config.replay_window);
-        Self {
+        Ok(Self {
+            // A dedicated key exists only once an association is requested.
+            protector: Protector::new(provider, config.security.global()),
             config,
-            protector: Protector::new(provider, policy),
             state: SessionState::Idle,
             invoke_id: 0,
-            outstanding: None,
-            invocation_counter,
+            long_invoke_id: 0,
+            pending: None,
             peer_replay,
             negotiated: None,
             server_system_title: None,
-            client_challenge: [0; 64],
-            client_challenge_len: 0,
+            client_challenge: [0; CHALLENGE_LEN],
             server_challenge: [0; 64],
             server_challenge_len: 0,
             gbt_rx: None,
-            scratch: [0; N],
-        }
+            scratch: Wiped::new(),
+        })
+    }
+
+    /// The key store, for its counter: persist [`CryptoProvider::last_counter`].
+    pub const fn provider(&self) -> &P {
+        self.protector.provider()
+    }
+
+    /// The key store, mutably. Change keys only between associations.
+    pub const fn provider_mut(&mut self) -> &mut P {
+        self.protector.provider_mut()
     }
 
     /// What the session is doing.
@@ -335,187 +375,140 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         self.server_system_title
     }
 
-    /// The invocation counter the client last sent under.
-    ///
-    /// Persist this. Restoring a lower value after a restart reuses a nonce; see
-    /// [`ClientConfig::invocation_counter`].
+    /// The invocation counter last sent under. **Persist it**, and build the next provider
+    /// with it: a lower value repeats nonces.
     #[must_use]
-    pub const fn invocation_counter(&self) -> u32 {
-        self.invocation_counter.get()
+    pub fn invocation_counter(&self) -> u32 {
+        self.provider().last_counter()
     }
 
-    /// Start the invocation counter from a known value, after reading the meter's
-    /// record of it or restoring one from storage.
+    /// The largest payload a block of a long SET or ACTION parameter may carry, when the
+    /// first block also carries `extra` bytes of selector or attribute list.
     ///
-    /// Only ever move it *forward*. There is no check here, because a client that has
-    /// just read a higher value out of the meter's own counter object is doing the
-    /// right thing and a client that sets it backwards is burning the key either way.
-    pub const fn set_invocation_counter(&mut self, value: u32) {
-        self.invocation_counter = InvocationCounter::new(value);
-    }
-
-    /// The highest invocation counter accepted from the server, if any.
-    #[must_use]
-    pub const fn peer_invocation_counter(&self) -> Option<u32> {
-        self.peer_replay.highest()
-    }
-
-    /// The largest payload a block of a long SET or ACTION parameter may carry.
-    ///
-    /// Deliberately conservative: every header field is counted at its longest, and
-    /// protection at its worst case. A few wasted bytes per block cost one extra block
-    /// on a very long transfer; a block one byte too large is a request the server drops.
-    fn max_fragment(&self) -> Result<core::num::NonZeroUsize> {
-        self.max_fragment_less(0)
-    }
-
-    /// The same, with `extra` bytes of header this transfer carries beyond the fixed
-    /// part — the encoded selective-access descriptor of a blocked SET, which rides in
-    /// the first block and is as long as the selector makes it.
-    ///
-    /// Every block is sized as though it carried the descriptor, not just the first.
-    /// That wastes a few bytes per block on a long transfer; sizing only the first block
-    /// down would make the later ones a different size for no gain, and getting *that*
-    /// arithmetic wrong produces a request the server drops with nothing to point at.
-    fn max_fragment_less(&self, extra: usize) -> Result<core::num::NonZeroUsize> {
-        // The block header at its longest: APDU tag, request choice, invoke id, the
-        // attribute or method descriptor, the selective-access usage flag, the last-block
-        // flag, the four-byte block number, and a length prefix in its longest form.
+    /// Every header field is counted at its longest, and every block as if it were the
+    /// first. A few wasted bytes cost one more block on a long transfer; a block one byte
+    /// too large is a request the server drops.
+    fn max_fragment(&self, extra: usize) -> Result<core::num::NonZeroUsize> {
+        // APDU tag, request choice, invoke id, descriptor, selective-access flag,
+        // last-block flag, block number, and a length prefix.
         const HEADER_MAX: usize = 1 + 1 + 1 + 9 + 1 + 1 + 4 + 5;
-        // The `glo-` tag, the ciphered service's length prefix at its longest, the
-        // security control byte, the invocation counter and the GCM tag.
+        // The `glo-` tag, a length prefix, the security control byte, the invocation
+        // counter and the GCM tag.
         const PROTECTION_MAX: usize = 1 + 5 + 1 + 4 + 12;
         let overhead = if self.config.security.is_none() { 0 } else { PROTECTION_MAX };
-        let ceiling =
-            self.negotiated.as_ref().map_or(self.config.max_pdu_size, |n| n.server_max_receive_pdu_size);
-        let fragment = usize::from(ceiling)
+        // The plain APDU is built in the scratch buffer, header and all.
+        let fragment = self
+            .negotiated
+            .as_ref()
+            .and_then(InitiateResponse::max_request_len)
+            .map_or(N, |limit| limit.saturating_sub(overhead).min(N))
             .saturating_sub(HEADER_MAX)
-            .saturating_sub(overhead)
-            .saturating_sub(extra)
-            .min(N);
-        // A negotiated PDU size that leaves no room for a payload cannot carry a blocked
-        // transfer at all, and a transfer of zero-length blocks would never finish.
+            .saturating_sub(extra);
         core::num::NonZeroUsize::new(fragment).ok_or(Error::new(ErrorKind::InvalidLength, 0))
-    }
-
-    fn next_long_invoke_id(&mut self) -> LongInvokeId {
-        self.invoke_id = self.invoke_id.wrapping_add(1) & 0x0F;
-        self.gbt_rx = None;
-        // ACSE's short invoke id is not in play for an ACCESS exchange, so nothing is
-        // outstanding under one: leaving a stale id here would have a later block
-        // request continue an invocation that is over.
-        self.outstanding = None;
-        LongInvokeId::new(u32::from(self.invoke_id)).confirmed()
     }
 
     fn next_invoke_id(&mut self) -> InvokeId {
         self.invoke_id = self.invoke_id.wrapping_add(1) & 0x0F;
-        // A new request abandons a response still arriving in blocks: its remaining
-        // blocks answer a question nobody is asking any more.
+        InvokeId::confirmed(self.invoke_id)
+    }
+
+    /// Make a new request the one in flight. Whatever was in flight is given up, blocks
+    /// and all.
+    const fn expect(&mut self, service: Service, invoke_id: u32) {
         self.gbt_rx = None;
-        let id = InvokeId::confirmed(self.invoke_id);
-        self.outstanding = Some(id);
+        self.pending = Some(Pending { service, invoke_id, sent: 0, wanted: 1 });
+    }
+
+    fn begin(&mut self, service: Service) -> InvokeId {
+        let id = self.next_invoke_id();
+        self.expect(service, u32::from(id.id()));
         id
+    }
+
+    fn begin_access(&mut self) -> LongInvokeId {
+        self.long_invoke_id = self.long_invoke_id.wrapping_add(1) & 0x00FF_FFFF;
+        self.expect(Service::Access, self.long_invoke_id);
+        LongInvokeId::new(self.long_invoke_id).confirmed()
+    }
+
+    /// The invoke id of the `service` request in flight, to continue it.
+    fn continuing(&self, service: Service) -> Result<InvokeId> {
+        self.pending
+            .filter(|p| p.service == service)
+            .map(|p| InvokeId::confirmed(p.invoke_id as u8))
+            .ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))
     }
 
     fn application_context(&self) -> ApplicationContext {
         ApplicationContext::for_referencing(self.config.referencing, !self.config.security.is_none())
     }
 
-    /// Build the AARQ that opens the association.
-    ///
-    /// # Errors
-    /// When the buffer is too small, when high level security is configured without a
-    /// system title, or when a challenge is needed and the provider has no entropy.
-    pub fn associate_request(&mut self, out: &mut [u8]) -> Result<usize> {
-        // Proposing short-name referencing from a build that left the `sn` feature out
-        // would open an association with no services in it. Refusing here says so before
-        // a byte goes out, rather than after a handshake that appeared to work.
-        #[cfg(not(feature = "sn"))]
-        if self.config.referencing == Referencing::ShortName {
-            return Err(Error::new(ErrorKind::Unsupported, 0));
-        }
-        let ciphered = !self.config.security.is_none();
-        if (ciphered || self.config.mechanism == AuthMechanism::HighGmac)
-            && self.config.system_title.is_none()
-        {
-            // Without a system title the client cannot form a nonce, so every frame it
-            // sent would share one — which is worse than not connecting.
-            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-        }
-
-        let mut initiate = InitiateRequest {
-            proposed_dlms_version: crate::xdlms::DLMS_VERSION,
+    /// Encode an InitiateRequest as user information, protected when the association is
+    /// ciphered. Always under the global key set: the dedicated key travels inside it.
+    fn initiate_request(&self, out: &mut [u8]) -> Result<usize> {
+        let initiate = InitiateRequest {
+            dedicated_key: match self.state {
+                SessionState::Idle => self.protector.dedicated_key(),
+                _ => None,
+            },
             proposed_conformance: self.config.conformance,
             client_max_receive_pdu_size: self.config.max_pdu_size,
             ..Default::default()
         };
-        // The dedicated key travels inside the ciphered InitiateRequest, so it is only
-        // ever offered in a ciphered context — sending one in the clear would publish it.
-        if ciphered && self.config.security.dedicated() {
-            initiate.dedicated_key =
-                Some(self.protector.provider().dedicated_key().ok_or(Error::new(ErrorKind::Unsupported, 0))?);
+        let mut plain = Wiped::<64>::new();
+        let mut w = SliceWriter::new(&mut plain);
+        w.write_u8(ApduTag::InitiateRequest.as_u8())?;
+        initiate.encode(&mut w)?;
+        let n = w.written();
+        let policy = self.config.security.global();
+        let ctx = Outgoing {
+            system_title: self.config.system_title.unwrap_or_default(),
+            invocation_counter: if policy.is_none() { 0 } else { self.provider().next_counter()? },
+            auth_key: self.protector.auth_key(),
+            policy,
+            general_allowed: false,
+        };
+        protect_apdu(&self.protector, &ctx, plain.get(..n).unwrap_or(&[]), out)
+    }
+
+    /// Build the AARQ that opens the association. Whatever association this session had is
+    /// forgotten; the counters are kept.
+    ///
+    /// # Errors
+    /// When the buffer is too small, the invocation counter is exhausted, or the provider
+    /// has no randomness for a challenge or a dedicated key.
+    pub fn associate_request(&mut self, out: &mut [u8]) -> Result<usize> {
+        self.end(SessionState::Idle);
+        if self.config.security.dedicated() {
+            let mut bytes = Wiped::<{ Key::MAX_LEN }>::new();
+            let bytes = bytes
+                .get_mut(..self.config.security.suite.key_len())
+                .ok_or(Error::new(ErrorKind::InvalidLength, 0))?;
+            self.provider().random(bytes)?;
+            self.protector.set_dedicated_key(Some(Key::from_slice(bytes)?));
         }
-
-        // The InitiateRequest is protected on its own, inside the user information.
-        let mut plain = [0u8; 64];
-        let mut pw = SliceWriter::new(&mut plain);
-        pw.write_u8(ApduTag::InitiateRequest.as_u8())?;
-        initiate.encode(&mut pw)?;
-        let plain_len = pw.written();
-
         let mut user_info = [0u8; 160];
-        let user_info = if ciphered {
-            let ic = self.next_counter()?;
-            let title = self.config.system_title.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
-            let mut body = [0u8; 128];
-            // Always the *global* key set, whatever the association will use afterwards:
-            // the dedicated key is delivered inside this very message, so the peer
-            // cannot yet hold it. Protecting the InitiateRequest with it produces a
-            // frame nobody can open.
-            let payload = self.protector.protect_as(
-                self.config.security.global(),
-                &title,
-                ic,
-                self.auth_key()?,
-                &plain[..plain_len],
-                &mut body,
-            )?;
-            let mut w = SliceWriter::new(&mut user_info);
-            let tag = ApduTag::InitiateRequest
-                .protected_as(Protection::Global)
-                .ok_or(Error::new(ErrorKind::Unsupported, 0))?;
-            w.write_u8(tag.as_u8())?;
-            crate::xdlms::CipheredService {
-                security_control: self.config.security.control(),
-                invocation_counter: ic,
-                payload,
+        let n = self.initiate_request(&mut user_info)?;
+
+        let mechanism = self.config.authentication.mechanism();
+        let credential = match &self.config.authentication {
+            Authentication::None => None,
+            Authentication::Low(password) => Some(password.expose()),
+            Authentication::HighGmac => {
+                self.protector.provider().random(&mut self.client_challenge)?;
+                Some(&self.client_challenge[..])
             }
-            .encode(&mut w)?;
-            let n = w.written();
-            &user_info[..n]
-        } else {
-            &plain[..plain_len]
         };
-
-        let challenge = if self.config.mechanism.is_high_level() {
-            let len = self.config.challenge_len.clamp(8, 64);
-            self.protector.provider().random(&mut self.client_challenge[..len])?;
-            self.client_challenge_len = len;
-            Some(&self.client_challenge[..len])
-        } else {
-            self.config.password.as_ref().map(crate::security::Secret::expose)
-        };
-
+        let named = mechanism != AuthMechanism::None;
         let aarq = Aarq {
-            application_context: Some(self.application_context()),
+            application_context: self.application_context(),
             called_ap_title: None,
             calling_ap_title: self.config.system_title.as_ref().map(|t| &t.0[..]),
             calling_ae_qualifier: None,
-            sender_acse_requirements: self.config.mechanism != AuthMechanism::None,
-            mechanism_name: (self.config.mechanism != AuthMechanism::None).then_some(self.config.mechanism),
-            calling_authentication_value: challenge,
-            user_information: Some(user_info),
+            sender_acse_requirements: named,
+            mechanism_name: named.then_some(mechanism),
+            calling_authentication_value: credential,
+            user_information: Some(user_info.get(..n).unwrap_or(&[])),
         };
         let mut w = SliceWriter::new(out);
         aarq.encode(&mut w)?;
@@ -526,139 +519,141 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     /// Consume the AARE and say what happens next.
     ///
     /// # Errors
-    /// When the APDU is not an AARE, when the negotiated version is not one this crate
-    /// speaks, or when the server's InitiateResponse cannot be unprotected.
+    /// When no request is outstanding, or the answer is malformed, does not verify, or
+    /// agrees to something that was not proposed. The session is then closed.
     pub fn handle_associate_response(&mut self, apdu: &[u8]) -> Result<AssociationStep> {
-        // A server that cannot even get as far as an AARE answers with an exception.
-        // Decoding it as a malformed AARE would turn the one message that says how to
-        // recover into `invalid tag 0xd8`.
-        if apdu.first().copied() == Some(ApduTag::ExceptionResponse.as_u8()) {
-            self.state = SessionState::Closed;
-            return Ok(AssociationStep::Exception(ExceptionResponse::from_bytes(
-                apdu.get(1..).unwrap_or(&[]),
-            )?));
+        if self.state != SessionState::Associating {
+            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+        }
+        let step = self.examine_associate_response(apdu);
+        match step {
+            Ok(AssociationStep::Established) => self.state = SessionState::Associated,
+            Ok(AssociationStep::HlsReplyRequired) => self.state = SessionState::AuthenticatingHls,
+            _ => self.end(SessionState::Closed),
+        }
+        step
+    }
+
+    fn examine_associate_response(&mut self, apdu: &[u8]) -> Result<AssociationStep> {
+        if let [tag, body @ ..] = apdu {
+            if *tag == ApduTag::ExceptionResponse.as_u8() {
+                return Ok(AssociationStep::Exception(ExceptionResponse::from_bytes(body)?));
+            }
         }
         let aare = Aare::from_bytes(apdu)?;
-        if let Some(title) = aare.responding_ap_title {
-            self.server_system_title = Some(SystemTitle::from_slice(title)?);
-        }
         if !aare.is_accepted() {
-            self.state = SessionState::Closed;
             return Ok(AssociationStep::Rejected { result: aare.result, diagnostic: aare.diagnostic });
         }
 
-        // An accepted association must be the one that was asked for. The context says
-        // whether the association is ciphered and how objects are named, and the
-        // mechanism says how the client proves who it is; a server that answers "yes"
-        // to a *different* pair has not agreed to anything the client proposed. The
-        // ACSE fields are not protected, so this is not by itself an authentication —
-        // it is the check that stops the handshake continuing under the wrong
-        // assumptions, which is where a downgrade would otherwise be laundered into a
-        // session that never notices.
-        let proposed = self.application_context();
-        if aare.application_context.is_some_and(|got| got != proposed) {
-            self.state = SessionState::Closed;
-            return Ok(AssociationStep::Rejected {
+        // An accepted association must be the one that was asked for. The ACSE fields are not
+        // protected, so this does not authenticate the server; it stops a downgrade.
+        let refused = |diagnostic| {
+            Ok(AssociationStep::Rejected {
                 result: AssociationResult::RejectedPermanent,
-                diagnostic: Diagnostic::User(crate::acse::UserDiagnostic::ApplicationContextNameNotSupported),
-            });
+                diagnostic: Diagnostic::User(diagnostic),
+            })
+        };
+        if aare.application_context != self.application_context() {
+            return refused(crate::acse::UserDiagnostic::ApplicationContextNameNotSupported);
         }
-        if aare.mechanism_name.is_some_and(|got| got != self.config.mechanism) {
-            self.state = SessionState::Closed;
-            return Ok(AssociationStep::Rejected {
-                result: AssociationResult::RejectedPermanent,
-                diagnostic: Diagnostic::User(
-                    crate::acse::UserDiagnostic::AuthenticationMechanismNameNotRecognised,
-                ),
-            });
+        let mechanism = self.config.authentication.mechanism();
+        if aare.mechanism_name.is_some_and(|got| got != mechanism) {
+            return refused(crate::acse::UserDiagnostic::AuthenticationMechanismNameNotRecognised);
         }
-        // A server that names no mechanism has not accepted the one that was proposed.
-        if self.config.mechanism != AuthMechanism::None && aare.mechanism_name.is_none() {
-            self.state = SessionState::Closed;
-            return Ok(AssociationStep::Rejected {
-                result: AssociationResult::RejectedPermanent,
-                diagnostic: Diagnostic::User(crate::acse::UserDiagnostic::AuthenticationRequired),
-            });
+        // The mechanism name is optional, and many meters leave it out for a password. A
+        // high-level mechanism must be named: the next pass depends on it.
+        if mechanism.is_high_level() && aare.mechanism_name.is_none() {
+            return refused(crate::acse::UserDiagnostic::AuthenticationRequired);
         }
 
-        if let Some(user_info) = aare.user_information {
-            let mut buf = [0u8; 256];
-            // The InitiateResponse is protected globally for the same reason the request
-            // is, so it is unprotected under the global policy rather than the
-            // association's.
-            let plain = self.unprotect_initiate(user_info, &mut buf)?;
-            let mut r = Reader::new(plain);
-            let tag = r.u8()?;
-            match ApduTag::from_u8(tag) {
-                Some(ApduTag::InitiateResponse) => {
-                    let resp = InitiateResponse::decode(&mut r)?;
-                    resp.check_version()?;
-                    self.negotiated = Some(resp);
-                }
-                Some(ApduTag::ConfirmedServiceError) => {
-                    self.state = SessionState::Closed;
-                    return Ok(AssociationStep::Rejected {
-                        result: AssociationResult::RejectedPermanent,
-                        diagnostic: aare.diagnostic,
-                    });
-                }
-                _ => return Err(Error::new(ErrorKind::UnexpectedMessage, 0)),
+        let ciphered = !self.config.security.is_none();
+        let hls = matches!(self.config.authentication, Authentication::HighGmac);
+        let unexpected = || Error::new(ErrorKind::UnexpectedMessage, 0);
+        let title = match aare.responding_ap_title.map(SystemTitle::from_slice) {
+            Some(Ok(title)) => Some(title),
+            // Without cryptography the title is only a label.
+            _ if !ciphered && !hls => None,
+            Some(Err(e)) => return Err(e),
+            None => return Err(unexpected()),
+        };
+        // A server under this end's own title could be playing its own frames back to it.
+        if (ciphered || hls) && title == self.config.system_title {
+            return Err(unexpected());
+        }
+
+        let mut window = if title == self.server_system_title {
+            self.peer_replay
+        } else {
+            ReplayWindow::new(self.config.replay_window)
+        };
+        let ctx = Incoming {
+            peer: title,
+            auth_key: self.protector.auth_key(),
+            policy: self.config.security.global(),
+            // An error discloses nothing and opens nothing, so it may be unprotected.
+            plain_allowed: &[ApduTag::ConfirmedServiceError],
+        };
+        let mut buf = [0u8; 256];
+        let user_info = aare.user_information.ok_or_else(unexpected)?;
+        let (plain, _) = unprotect_apdu(&self.protector, &ctx, &mut window, user_info, &mut buf)?;
+        let (tag, body) = plain.split_first().ok_or_else(unexpected)?;
+        let mut response = match ApduTag::from_u8(*tag) {
+            Some(ApduTag::InitiateResponse) => InitiateResponse::from_bytes(body)?,
+            Some(ApduTag::ConfirmedServiceError) => {
+                return Ok(AssociationStep::Rejected {
+                    result: AssociationResult::RejectedPermanent,
+                    diagnostic: aare.diagnostic,
+                });
             }
+            _ => return Err(unexpected()),
+        };
+        response.check_version()?;
+        // A server cannot agree to what was not proposed.
+        response.negotiated_conformance = self.config.conformance.negotiate(response.negotiated_conformance);
+        if response.negotiated_conformance.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidValue, 0));
         }
 
-        // From here on the association's own protection applies, which is the dedicated
-        // key set when one was delivered in the InitiateRequest.
-        if self.config.security.dedicated() {
-            self.protector.set_dedicated(true);
-        }
-
-        if self.config.mechanism.is_high_level() {
-            let challenge =
-                aare.responding_authentication_value.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
-            if challenge.len() > 64 {
+        if hls {
+            let challenge = aare.responding_authentication_value.ok_or_else(unexpected)?;
+            if challenge.len() < 8 {
                 return Err(Error::new(ErrorKind::InvalidLength, 0));
             }
-            self.server_challenge[..challenge.len()].copy_from_slice(challenge);
+            // Its own challenge back would let the server return the client's own proof.
+            if challenge == self.client_challenge {
+                return Err(unexpected());
+            }
+            self.server_challenge
+                .get_mut(..challenge.len())
+                .ok_or(Error::new(ErrorKind::InvalidLength, 0))?
+                .copy_from_slice(challenge);
             self.server_challenge_len = challenge.len();
-            self.state = SessionState::AuthenticatingHls;
-            return Ok(AssociationStep::HlsReplyRequired);
         }
-
-        self.state = SessionState::Associated;
-        Ok(AssociationStep::Established)
+        self.server_system_title = title;
+        self.peer_replay = window;
+        self.negotiated = Some(response);
+        Ok(if hls { AssociationStep::HlsReplyRequired } else { AssociationStep::Established })
     }
 
-    /// Build the `reply_to_HLS_authentication` request that answers the server's
-    /// challenge.
+    /// Build the request that answers the server's challenge.
     ///
     /// # Errors
-    /// When the mechanism is not one this crate implements, or the session is not at
-    /// this step.
+    /// When no challenge is outstanding, or the invocation counter is exhausted.
     pub fn hls_reply_request(&mut self, out: &mut [u8]) -> Result<usize> {
         if self.state != SessionState::AuthenticatingHls {
             return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
         }
-        if self.config.mechanism != AuthMechanism::HighGmac {
-            // Mechanisms 3, 4, 6 and 7 are named by the standard but their exact
-            // constructions are not in the material this crate was built from, and a
-            // guessed construction authenticates nothing.
-            return Err(Error::new(ErrorKind::Unsupported, 0));
-        }
-        let title = self.config.system_title.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
-        let ic = self.next_counter()?;
         let mut reply = [0u8; 17];
         self.protector.hls_gmac_response(
-            &title,
-            ic,
+            &self.config.system_title.unwrap_or_default(),
+            self.provider().next_counter()?,
             self.auth_key()?,
-            &self.server_challenge[..self.server_challenge_len],
+            self.server_challenge.get(..self.server_challenge_len).unwrap_or(&[]),
             &mut reply,
         )?;
-
-        let descriptor = MethodDescriptor::new(15, Obis::new(0, 0, 40, 0, 0, 255), 1);
         let request = ActionRequest::Normal {
             invoke_id: self.next_invoke_id(),
-            descriptor,
+            descriptor: MethodDescriptor::new(15, self.config.association, 1),
             parameters: Some(Data::OctetString(&reply)),
         };
         self.send(&Apdu::ActionRequest(request), out)
@@ -667,18 +662,31 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     /// Consume the server's answer to the HLS reply.
     ///
     /// # Errors
-    /// [`ErrorKind::BadTag`] when the server's proof does not match the challenge the
-    /// client sent — which means the server does not hold the key, and the association
-    /// must not be used.
+    /// [`ErrorKind::BadTag`] when the server's proof is wrong: it does not hold the key.
+    /// Any error closes the session.
     pub fn handle_hls_reply_response(&mut self, apdu: &[u8]) -> Result<AssociationStep> {
+        if self.state != SessionState::AuthenticatingHls {
+            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+        }
+        let step = self.examine_hls_reply_response(apdu);
+        if matches!(step, Ok(AssociationStep::Established)) {
+            self.state = SessionState::Associated;
+        } else {
+            self.end(SessionState::Closed);
+        }
+        step
+    }
+
+    fn examine_hls_reply_response(&mut self, apdu: &[u8]) -> Result<AssociationStep> {
+        let unexpected = || Error::new(ErrorKind::UnexpectedMessage, 0);
         let mut buf = [0u8; 512];
         let plain = self.unprotect_into(apdu, &mut buf)?;
-        let apdu = Apdu::from_bytes(plain)?;
-        let Apdu::ActionResponse(crate::xdlms::ActionResponse::Normal { response, .. }) = apdu else {
-            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+        let response = match Apdu::from_bytes(plain)? {
+            Apdu::ActionResponse(ActionResponse::Normal { response, .. }) => response,
+            Apdu::ExceptionResponse(e) => return Ok(AssociationStep::Exception(e)),
+            _ => return Err(unexpected()),
         };
         if !response.result.is_success() {
-            self.state = SessionState::Closed;
             return Ok(AssociationStep::Rejected {
                 result: AssociationResult::RejectedPermanent,
                 diagnostic: Diagnostic::User(crate::acse::UserDiagnostic::AuthenticationFailure),
@@ -688,16 +696,22 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             .return_parameters
             .and_then(|p| p.value().ok())
             .and_then(|d| d.as_bytes())
-            .ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
-        let peer = self.server_system_title.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
-        self.protector.verify_hls_gmac(
-            &peer,
-            self.auth_key()?,
-            &self.client_challenge[..self.client_challenge_len],
-            proof,
-        )?;
-        self.state = SessionState::Associated;
+            .ok_or_else(unexpected)?;
+        let peer = self.server_system_title.ok_or_else(unexpected)?;
+        self.protector.verify_hls_gmac(&peer, self.auth_key()?, &self.client_challenge, proof)?;
         Ok(AssociationStep::Established)
+    }
+
+    /// Leave the association for `state`, forgetting its key and its challenges.
+    fn end(&mut self, state: SessionState) {
+        self.state = state;
+        self.pending = None;
+        self.gbt_rx = None;
+        self.negotiated = None;
+        self.protector.set_dedicated_key(None);
+        self.client_challenge = [0; CHALLENGE_LEN];
+        self.server_challenge = [0; 64];
+        self.server_challenge_len = 0;
     }
 
     /// Build a GET request for one attribute.
@@ -716,7 +730,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         if access.is_some() {
             self.require_conformance(Conformance::SELECTIVE_ACCESS)?;
         }
-        let request = GetRequest::Normal { invoke_id: self.next_invoke_id(), descriptor, access };
+        let request = GetRequest::Normal { invoke_id: self.begin(Service::Get), descriptor, access };
         self.send(&Apdu::GetRequest(request), out)
     }
 
@@ -773,7 +787,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         }
         let n = lw.written();
         let request = GetRequest::WithList {
-            invoke_id: self.next_invoke_id(),
+            invoke_id: self.begin(Service::Get),
             list: List::from_raw(items.len(), &encoded[..n]),
         };
         self.send(&Apdu::GetRequest(request), out)
@@ -791,9 +805,11 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     /// when the buffer is too small.
     pub fn get_next_block_request(&mut self, block_number: u32, out: &mut [u8]) -> Result<usize> {
         self.require_associated()?;
-        let invoke_id = self.outstanding.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
+        let invoke_id = self.continuing(Service::Get)?;
         let request = GetRequest::Next { invoke_id, block_number };
-        self.send(&Apdu::GetRequest(request), out)
+        let n = self.send(&Apdu::GetRequest(request), out)?;
+        self.want(block_number);
+        Ok(n)
     }
 
     /// Build a SET request.
@@ -813,7 +829,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         if access.is_some() {
             self.require_conformance(Conformance::SELECTIVE_ACCESS)?;
         }
-        let request = SetRequest::Normal { invoke_id: self.next_invoke_id(), descriptor, access, value };
+        let request = SetRequest::Normal { invoke_id: self.begin(Service::Set), descriptor, access, value };
         self.send(&Apdu::SetRequest(request), out)
     }
 
@@ -856,7 +872,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         }
         let end = lw.written();
         let request = SetRequest::WithList {
-            invoke_id: self.next_invoke_id(),
+            invoke_id: self.begin(Service::Set),
             descriptors: List::from_raw(items.len(), encoded.get(..descriptors_end).unwrap_or(&[])),
             values: List::from_raw(values.len(), encoded.get(descriptors_end..end).unwrap_or(&[])),
         };
@@ -902,7 +918,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         }
         let end = lw.written();
         let request = ActionRequest::WithList {
-            invoke_id: self.next_invoke_id(),
+            invoke_id: self.begin(Service::Action),
             descriptors: List::from_raw(descriptors.len(), encoded.get(..descriptors_end).unwrap_or(&[])),
             parameters: List::from_raw(parameters.len(), encoded.get(descriptors_end..end).unwrap_or(&[])),
         };
@@ -946,7 +962,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             bytes: values,
             sent: 0,
             block: 0,
-            fragment: self.max_fragment_less(extra)?,
+            fragment: self.max_fragment(extra)?,
         })
     }
 
@@ -992,7 +1008,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             bytes: value,
             sent: 0,
             block: 0,
-            fragment: self.max_fragment_less(extra)?,
+            fragment: self.max_fragment(extra)?,
         })
     }
 
@@ -1014,7 +1030,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             bytes: parameters,
             sent: 0,
             block: 0,
-            fragment: self.max_fragment()?,
+            fragment: self.max_fragment(0)?,
         })
     }
 
@@ -1033,11 +1049,11 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
         }
         let first = sender.block == 0;
-        let invoke_id = if first {
-            self.next_invoke_id()
-        } else {
-            self.outstanding.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?
+        let service = match sender.target {
+            BlockTarget::Method(_) => Service::Action,
+            BlockTarget::Attribute { .. } | BlockTarget::AttributeList(_) => Service::Set,
         };
+        let invoke_id = if first { self.begin(service) } else { self.continuing(service)? };
         let end = sender.sent.saturating_add(sender.fragment.get()).min(sender.bytes.len());
         let raw_data = sender.bytes.get(sender.sent..end).unwrap_or(&[]);
         let last_block = end == sender.bytes.len();
@@ -1067,6 +1083,9 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         let n = self.send(&apdu, out)?;
         sender.sent = end;
         sender.block = block_number;
+        if let Some(p) = &mut self.pending {
+            p.sent = block_number;
+        }
         Ok(n)
     }
 
@@ -1079,9 +1098,18 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     /// When the association is not open, or no invocation is outstanding.
     pub fn action_next_block_request(&mut self, block_number: u32, out: &mut [u8]) -> Result<usize> {
         self.require_associated()?;
-        let invoke_id = self.outstanding.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
+        let invoke_id = self.continuing(Service::Action)?;
         let request = ActionRequest::NextPblock { invoke_id, block_number };
-        self.send(&Apdu::ActionRequest(request), out)
+        let n = self.send(&Apdu::ActionRequest(request), out)?;
+        self.want(block_number);
+        Ok(n)
+    }
+
+    /// The server was told that result block `received` arrived.
+    fn want(&mut self, received: u32) {
+        if let Some(p) = &mut self.pending {
+            p.wanted = received.saturating_add(1);
+        }
     }
 
     /// Read, write and invoke in one exchange — the ACCESS service.
@@ -1126,7 +1154,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         let end = lw.written();
 
         let request = crate::xdlms::AccessRequest {
-            long_invoke_id: self.next_long_invoke_id(),
+            long_invoke_id: self.begin_access(),
             date_time: crate::xdlms::OptionalDateTime(None),
             specification: List::from_raw(items.len(), encoded.get(..spec_end).unwrap_or(&[])),
             data: List::from_raw(items.len(), encoded.get(spec_end..end).unwrap_or(&[])),
@@ -1172,10 +1200,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         let request = crate::xdlms::ReadRequest {
             specification: List::from_raw(items.len(), encoded.get(..n).unwrap_or(&[])),
         };
-        // The short-name services carry no invoke id at all, so nothing is outstanding
-        // under one: leaving a stale id here would let a later block request continue an
-        // invocation that is over.
-        self.outstanding = None;
+        self.expect(Service::Read, 0);
         self.send(&Apdu::ReadRequest(request), out)
     }
 
@@ -1209,7 +1234,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         values: &[Data<'_>],
         out: &mut [u8],
     ) -> Result<usize> {
-        self.require_short_name_write(items, values)?;
+        self.require_short_name_write(Conformance::WRITE, items, values)?;
         // Both lists go into one local buffer, back to back, because `List` is a
         // borrowed view that never owns what it describes — and a local rather than a
         // field of the session, so building the APDU afterwards does not conflict with
@@ -1228,7 +1253,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             specification: List::from_raw(items.len(), encoded.get(..spec_end).unwrap_or(&[])),
             values: List::from_raw(values.len(), encoded.get(spec_end..end).unwrap_or(&[])),
         };
-        self.outstanding = None;
+        self.expect(Service::Write, 0);
         self.send(&Apdu::WriteRequest(request), out)
     }
 
@@ -1248,8 +1273,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         values: &[Data<'_>],
         out: &mut [u8],
     ) -> Result<usize> {
-        self.require_short_name_write(items, values)?;
-        self.require_conformance(Conformance::UNCONFIRMED_WRITE)?;
+        self.require_short_name_write(Conformance::UNCONFIRMED_WRITE, items, values)?;
         let mut encoded = [0u8; N];
         let mut lw = SliceWriter::new(&mut encoded);
         for item in items {
@@ -1260,11 +1284,12 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             value.encode(&mut lw)?;
         }
         let end = lw.written();
-        let request = crate::xdlms::UnconfirmedWriteRequest {
+        let request = crate::xdlms::WriteRequest {
             specification: List::from_raw(items.len(), encoded.get(..spec_end).unwrap_or(&[])),
             values: List::from_raw(values.len(), encoded.get(spec_end..end).unwrap_or(&[])),
         };
-        self.outstanding = None;
+        self.gbt_rx = None;
+        self.pending = None;
         self.send(&Apdu::UnconfirmedWriteRequest(request), out)
     }
 
@@ -1272,12 +1297,13 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     #[cfg(feature = "sn")]
     fn require_short_name_write(
         &self,
+        service: Conformance,
         items: &[crate::xdlms::VariableAccess<'_>],
         values: &[Data<'_>],
     ) -> Result<()> {
         self.require_associated()?;
         self.require_short_name()?;
-        self.require_conformance(Conformance::WRITE)?;
+        self.require_conformance(service)?;
         if items.is_empty() || items.len() != values.len() {
             return Err(Error::new(ErrorKind::InvalidValue, 0));
         }
@@ -1297,20 +1323,56 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     ) -> Result<usize> {
         self.require_associated()?;
         self.require_conformance(Conformance::ACTION)?;
-        let request = ActionRequest::Normal { invoke_id: self.next_invoke_id(), descriptor, parameters };
+        let request =
+            ActionRequest::Normal { invoke_id: self.begin(Service::Action), descriptor, parameters };
         self.send(&Apdu::ActionRequest(request), out)
     }
 
     /// Build the request that releases the association.
     ///
+    /// In a ciphered association it carries a protected InitiateRequest, which proves to the
+    /// server who is releasing.
+    ///
     /// # Errors
-    /// When the buffer is too small.
+    /// When no association is open, the buffer is too small, or the invocation counter is
+    /// exhausted.
     pub fn release_request(&mut self, out: &mut [u8]) -> Result<usize> {
-        let rlrq = Rlrq { reason: Some(ReleaseReason::Normal), user_information: None };
+        self.require_associated()?;
+        let mut user_info = [0u8; 160];
+        let user_information = if self.config.security.is_none() {
+            None
+        } else {
+            let n = self.initiate_request(&mut user_info)?;
+            user_info.get(..n)
+        };
+        let rlrq = Rlrq { reason: Some(ReleaseReason::Normal), user_information };
         let mut w = SliceWriter::new(out);
         rlrq.encode(&mut w)?;
         self.state = SessionState::Releasing;
+        self.gbt_rx = None;
+        self.pending = None;
         Ok(w.written())
+    }
+
+    /// Check a release response and end the session. Its user information is verified when
+    /// present; a response without any is accepted, because many servers send none and
+    /// nothing is lost by believing a forged one.
+    fn handle_release_response(&mut self, rlre: &Rlre<'_>) -> Result<Response<'static>> {
+        if self.state != SessionState::Releasing {
+            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+        }
+        if let (false, Some(proof)) = (self.config.security.is_none(), rlre.user_information) {
+            let ctx = Incoming {
+                peer: self.server_system_title,
+                auth_key: self.protector.auth_key(),
+                policy: self.config.security.global(),
+                plain_allowed: &[],
+            };
+            let mut buf = [0u8; 256];
+            unprotect_apdu(&self.protector, &ctx, &mut self.peer_replay, proof, &mut buf)?;
+        }
+        self.end(SessionState::Closed);
+        Ok(Response::Released { reason: rlre.reason })
     }
 
     /// Consume a response APDU.
@@ -1325,6 +1387,10 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     /// complete the answer is [`Response::Pending`] (receive again) or
     /// [`Response::Acknowledge`] (send its bytes, then receive again); then it is the
     /// response itself. The [`Client`](crate::client::Client) driver does all of this.
+    ///
+    /// **Late and unsolicited APDUs.** [`Response::Stale`] and [`Response::Notification`]
+    /// may come at any time, between the blocks of a response too. They leave the request
+    /// in flight as it was: receive again.
     ///
     /// # Errors
     /// When the APDU is malformed, protected more weakly than the policy demands, or
@@ -1348,23 +1414,23 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
                 }
             }
         } else {
-            // A whole response while blocks were arriving ends that transfer: the server
-            // has moved on, and gathering more of it would splice two answers.
-            self.gbt_rx = None;
-            self.unprotect_into(apdu, buf)?
+            if self.is_unprotected_push(apdu) {
+                return Ok((Response::Stale, &[]));
+            }
+            // Blocks gathered so far stay where they are until this APDU proves to be the
+            // answer.
+            let gathered = self.gbt_rx.as_ref().map_or(0, GbtRecvCursor::len);
+            let free = buf.get_mut(gathered..).ok_or(Error::new(ErrorKind::InvalidLength, 0))?;
+            self.unprotect_into(apdu, free)?
         };
         let decoded = Apdu::from_bytes(plain)?;
-        // An answer must be to the question that was asked. On a shared link — an
-        // RS-485 bus, a concentrator multiplexing several meters — a response with
-        // somebody else's invoke id is a reading attributed to the wrong request, and
-        // nothing downstream can tell.
-        if let Some(outstanding) = self.outstanding {
-            if let Some(got) = response_invoke_id(&decoded) {
-                if got.id() != outstanding.id() {
-                    return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-                }
-            }
+        if let Some(n) = notification(&decoded) {
+            return Ok((Response::Notification(n), plain));
         }
+        if !self.is_answer(&decoded) {
+            return Ok((Response::Stale, plain));
+        }
+        self.gbt_rx = None;
         let response = match decoded {
             Apdu::GetResponse(GetResponse::Normal { result, .. }) => match result.value() {
                 Ok(d) => Response::Data(d),
@@ -1390,19 +1456,17 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             Apdu::SetResponse(
                 SetResponse::WithList { results, .. } | SetResponse::LastDataBlockWithList { results, .. },
             ) => Response::ResultList(results),
-            Apdu::ActionResponse(crate::xdlms::ActionResponse::Normal { response, .. }) => {
-                Response::ActionResult {
-                    result: response.result,
-                    value: response.return_parameters.and_then(|p| p.value().ok()),
-                }
-            }
-            Apdu::ActionResponse(crate::xdlms::ActionResponse::NextPblock { block_number, .. }) => {
+            Apdu::ActionResponse(ActionResponse::Normal { response, .. }) => Response::ActionResult {
+                result: response.result,
+                value: response.return_parameters.map(GetDataResult::value),
+            },
+            Apdu::ActionResponse(ActionResponse::NextPblock { block_number, .. }) => {
                 Response::BlockAccepted { number: block_number }
             }
-            Apdu::ActionResponse(crate::xdlms::ActionResponse::WithList { responses, .. }) => {
+            Apdu::ActionResponse(ActionResponse::WithList { responses, .. }) => {
                 Response::ActionResults(responses)
             }
-            Apdu::ActionResponse(crate::xdlms::ActionResponse::WithPblock { block, .. }) => {
+            Apdu::ActionResponse(ActionResponse::WithPblock { block, .. }) => {
                 Response::Block { last: block.last_block, number: block.block_number, data: block.raw_data }
             }
             Apdu::AccessResponse(r) => Response::Access { data: r.data, results: r.response_specification },
@@ -1411,20 +1475,92 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             #[cfg(feature = "sn")]
             Apdu::WriteResponse(r) => Response::WriteResults(r.results),
             Apdu::ExceptionResponse(e) => Response::Exception(e),
-            Apdu::Rlre(rlre) => {
-                self.state = SessionState::Closed;
-                Response::Released { reason: rlre.reason }
-            }
+            Apdu::Rlre(rlre) => self.handle_release_response(&rlre)?,
             _ => return Err(Error::new(ErrorKind::UnexpectedMessage, 0)),
         };
+        if !matches!(response, Response::Block { last: false, .. } | Response::BlockAccepted { .. }) {
+            self.pending = None;
+        }
         Ok((response, plain))
+    }
+
+    /// A notification that came with no protection into an association that demands it.
+    fn is_unprotected_push(&self, apdu: &[u8]) -> bool {
+        !self.config.security.is_none()
+            && matches!(
+                apdu.first().copied().and_then(ApduTag::from_u8),
+                Some(
+                    ApduTag::DataNotification
+                        | ApduTag::EventNotificationRequest
+                        | ApduTag::InformationReportRequest
+                )
+            )
+    }
+
+    /// Whether a response answers the request in flight. An APDU that is not a response
+    /// at all counts as one, and is refused by name.
+    fn is_answer(&self, apdu: &Apdu<'_>) -> bool {
+        // The parts of the record the response names: service, invoke id, the request
+        // block it acknowledges and the result block it carries.
+        let (service, id, sent, wanted) = match apdu {
+            Apdu::GetResponse(r) => match *r {
+                GetResponse::Normal { invoke_id, .. } | GetResponse::WithList { invoke_id, .. } => {
+                    (Service::Get, u32::from(invoke_id.id()), None, None)
+                }
+                GetResponse::WithDataBlock { invoke_id, block } => {
+                    // A refusal ends the transfer whichever block it names.
+                    let number = block.result.is_ok().then_some(block.block_number);
+                    (Service::Get, u32::from(invoke_id.id()), None, number)
+                }
+            },
+            Apdu::SetResponse(r) => match *r {
+                SetResponse::Normal { invoke_id, .. } | SetResponse::WithList { invoke_id, .. } => {
+                    (Service::Set, u32::from(invoke_id.id()), None, None)
+                }
+                SetResponse::DataBlock { invoke_id, block_number }
+                | SetResponse::LastDataBlock { invoke_id, block_number, .. }
+                | SetResponse::LastDataBlockWithList { invoke_id, block_number, .. } => {
+                    (Service::Set, u32::from(invoke_id.id()), Some(block_number), None)
+                }
+            },
+            Apdu::ActionResponse(r) => match *r {
+                ActionResponse::Normal { invoke_id, .. } | ActionResponse::WithList { invoke_id, .. } => {
+                    (Service::Action, u32::from(invoke_id.id()), None, None)
+                }
+                ActionResponse::NextPblock { invoke_id, block_number } => {
+                    (Service::Action, u32::from(invoke_id.id()), Some(block_number), None)
+                }
+                ActionResponse::WithPblock { invoke_id, block } => {
+                    (Service::Action, u32::from(invoke_id.id()), None, Some(block.block_number))
+                }
+            },
+            Apdu::AccessResponse(r) => (Service::Access, r.long_invoke_id.id(), None, None),
+            #[cfg(feature = "sn")]
+            Apdu::ReadResponse(_) => (Service::Read, 0, None, None),
+            #[cfg(feature = "sn")]
+            Apdu::WriteResponse(_) => (Service::Write, 0, None, None),
+            #[cfg(feature = "sn")]
+            Apdu::InformationReportRequest(_) => return false,
+            Apdu::Rlre(_) => return self.state == SessionState::Releasing,
+            _ => return true,
+        };
+        self.pending.is_some_and(|p| {
+            p.service == service
+                && p.invoke_id == id
+                && sent.is_none_or(|n| n == p.sent)
+                && wanted.is_none_or(|n| n == p.wanted)
+        })
+    }
+
+    /// False when a late reply cannot be told from the one that is awaited.
+    #[cfg(feature = "std")]
+    pub(super) fn numbers_requests(&self) -> bool {
+        self.config.referencing == Referencing::LogicalName && self.state != SessionState::Releasing
     }
 
     #[cfg(feature = "std")]
     pub(super) fn abandon(&mut self) {
-        self.gbt_rx = None;
-        self.outstanding = None;
-        self.state = SessionState::Closed;
+        self.end(SessionState::Closed);
     }
 
     #[cfg(feature = "std")]
@@ -1449,7 +1585,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         }
         let ctx = Outgoing {
             system_title: self.config.system_title.ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?,
-            invocation_counter: self.invocation_counter.next()?,
+            invocation_counter: self.provider().next_counter()?,
             auth_key: self.protector.auth_key(),
             policy: self.protector.policy(),
             general_allowed: self.general_protection_agreed(),
@@ -1458,20 +1594,6 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         protect_apdu(&self.protector, &ctx, plain, out)
     }
 
-    /// Remove protection from the AARE's user information, which is protected with the
-    /// global key set even when the association will use a dedicated one.
-    fn unprotect_initiate<'b>(&mut self, apdu: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8]> {
-        let ctx = Incoming {
-            local: self.config.system_title,
-            peer: self.server_system_title,
-            auth_key: self.protector.auth_key(),
-            policy: self.config.security.global(),
-            plain_allowed: PLAIN_INITIATE,
-        };
-        unprotect_apdu(&self.protector, &ctx, &mut self.peer_replay, apdu, buf)
-    }
-
-    /// Remove protection from an incoming APDU, if it has any.
     /// Take one general-block-transfer APDU of a response.
     ///
     /// Blocks are gathered into `buf` — the caller's, and the same one on every call of a
@@ -1485,9 +1607,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         let Apdu::GeneralBlockTransfer(block) = Apdu::from_bytes(apdu)? else {
             return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
         };
-        // An empty block that is not the last one is an acknowledgement of blocks this
-        // client is sending.
-        if block.block_data.is_empty() && !block.control.last_block() {
+        if block.is_acknowledgement() {
             return Ok(GbtStep::Answer(Response::BlocksAcked {
                 acked: block.block_number_ack,
                 window: block.control.window(),
@@ -1496,8 +1616,8 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         let mut cursor = match self.gbt_rx {
             Some(c) => c,
             None if block.block_number == 1 => GbtRecvCursor::new(self.config.gbt_window),
-            // A block from the middle of a transfer nobody started.
-            None => return Err(Error::new(ErrorKind::UnexpectedMessage, 0)),
+            // The rest of a transfer that was given up.
+            None => return Ok(GbtStep::Answer(Response::Stale)),
         };
         let action = match cursor.push(buf, &block) {
             Ok(a) => a,
@@ -1521,7 +1641,6 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
             GbtAction::Complete => {
                 self.gbt_rx = None;
                 let ctx = Incoming {
-                    local: self.config.system_title,
                     peer: self.server_system_title,
                     auth_key: self.protector.auth_key(),
                     policy: self.protector.policy(),
@@ -1544,23 +1663,19 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
         self.gbt_rx.is_some()
     }
 
+    /// Remove protection from an incoming APDU, if it has any.
     fn unprotect_into<'b>(&mut self, apdu: &[u8], buf: &'b mut [u8]) -> Result<&'b [u8]> {
         let ctx = Incoming {
-            local: self.config.system_title,
             peer: self.server_system_title,
             auth_key: self.protector.auth_key(),
             policy: self.protector.policy(),
             plain_allowed: PLAIN_FROM_SERVER,
         };
-        unprotect_apdu(&self.protector, &ctx, &mut self.peer_replay, apdu, buf)
+        unprotect_apdu(&self.protector, &ctx, &mut self.peer_replay, apdu, buf).map(|(plain, _)| plain)
     }
 
     fn auth_key(&self) -> Result<&[u8]> {
         self.protector.auth_key().ok_or(Error::new(ErrorKind::Unsupported, 0))
-    }
-
-    fn next_counter(&mut self) -> Result<u32> {
-        self.invocation_counter.next()
     }
 
     /// Refuse a short-name service in an association that named objects the other way.
@@ -1597,7 +1712,7 @@ impl<P: CryptoProvider, const N: usize> ClientSession<P, N> {
     fn require_conformance(&self, required: Conformance) -> Result<()> {
         match &self.negotiated {
             Some(n) => n.negotiated_conformance.require(required),
-            None => Ok(()),
+            None => Err(Error::new(ErrorKind::UnexpectedMessage, 0)),
         }
     }
 }
@@ -1700,7 +1815,7 @@ impl<'a> BlockCollector<'a> {
     /// Whatever decoding the value returns — including [`ErrorKind::Truncated`] if this
     /// is called before the last block has arrived.
     pub fn value(&self) -> Result<Data<'_>> {
-        Data::from_bytes_in(self.bytes())
+        Data::from_bytes(self.bytes())
     }
 
     /// Decode what has been gathered as the result list of a `get-request-with-list`.
@@ -1723,32 +1838,13 @@ impl<'a> BlockCollector<'a> {
     }
 }
 
-/// The invoke id a confirmed response echoes, for the services that carry one.
-///
-/// `None` for the APDUs that have no invoke id at all — the ACSE ones, the exception
-/// response, and ACCESS, which uses a long invoke id of its own.
-const fn response_invoke_id(apdu: &Apdu<'_>) -> Option<InvokeId> {
-    Some(match apdu {
-        Apdu::GetResponse(
-            GetResponse::Normal { invoke_id, .. }
-            | GetResponse::WithDataBlock { invoke_id, .. }
-            | GetResponse::WithList { invoke_id, .. },
-        ) => *invoke_id,
-        Apdu::SetResponse(
-            SetResponse::Normal { invoke_id, .. }
-            | SetResponse::DataBlock { invoke_id, .. }
-            | SetResponse::LastDataBlock { invoke_id, .. }
-            | SetResponse::LastDataBlockWithList { invoke_id, .. }
-            | SetResponse::WithList { invoke_id, .. },
-        ) => *invoke_id,
-        Apdu::ActionResponse(
-            crate::xdlms::ActionResponse::Normal { invoke_id, .. }
-            | crate::xdlms::ActionResponse::WithPblock { invoke_id, .. }
-            | crate::xdlms::ActionResponse::WithList { invoke_id, .. }
-            | crate::xdlms::ActionResponse::NextPblock { invoke_id, .. },
-        ) => *invoke_id,
-        _ => return None,
-    })
+/// The notification an APDU is, if it is one.
+const fn notification<'a>(apdu: &Apdu<'a>) -> Option<Notification<'a>> {
+    match *apdu {
+        Apdu::DataNotification(n) => Some(Notification::Data(n)),
+        Apdu::EventNotification(n) => Some(Notification::Event(n)),
+        _ => None,
+    }
 }
 
 /// Which service a [`BlockSender`] is feeding.
@@ -1848,17 +1944,11 @@ impl<'a> AccessItem<'a> {
         match *self {
             Self::Get { descriptor, access: None } => AccessRequestSpecification::Get(descriptor),
             Self::Get { descriptor, access: Some(access) } => {
-                AccessRequestSpecification::GetWithSelection(AttributeDescriptorWithSelection {
-                    descriptor,
-                    access: Some(access),
-                })
+                AccessRequestSpecification::GetWithSelection { descriptor, access }
             }
             Self::Set { descriptor, access: None, .. } => AccessRequestSpecification::Set(descriptor),
             Self::Set { descriptor, access: Some(access), .. } => {
-                AccessRequestSpecification::SetWithSelection(AttributeDescriptorWithSelection {
-                    descriptor,
-                    access: Some(access),
-                })
+                AccessRequestSpecification::SetWithSelection { descriptor, access }
             }
             Self::Action { descriptor, .. } => AccessRequestSpecification::Action(descriptor),
         }

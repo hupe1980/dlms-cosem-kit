@@ -1,39 +1,60 @@
 +++
-title = "Protocol support"
-description = "Supported services, security mechanisms, transport limits and verification coverage."
+title = "Support"
 weight = 80
+description = "Which DLMS/COSEM services, security suites and transports dlms-cosem-kit supports, which meters it was tested with, and its limits."
+
+[extra]
+seo_title = "Supported services, meters and limits"
 +++
 
-## Protocol support
+## Supported
 
-| Area | Supported |
+| Area | |
 |---|---|
-| Associations | Logical-name referencing, optional short-name referencing, LLS and HLS-GMAC |
-| Services | GET, SET, ACTION, ACCESS, selective access, service blocks, general block transfer and push notifications |
-| Profiles | Capture-object descriptors, clock and entry selectors, null repetition, shortened rows and delta expansion |
-| Blocking client | Owned reads, reads into caller storage, list reads, scaled registers and method calls |
-| Security | Symmetric AES-GCM for suites 0–2, global and dedicated keys, key wrap and replay protection |
-| Transports | HDLC, TCP/UDP wrapper framing, blocking TCP and HDLC drivers, DSMR and eMUCs P1 telegrams |
+| Referencing | logical names; short names with feature `sn` |
+| Authentication | none, password (LLS), HLS with GMAC |
+| Services | GET, SET, ACTION and their lists, ACCESS, READ, WRITE, unconfirmed WRITE |
+| Block transfer | service blocks in both directions, general block transfer with windows and recovery |
+| Protection | AES-GCM in suites 0, 1 and 2; global, dedicated and broadcast keys; key wrap |
+| Profiles | by time and by entry; null, short rows, differences and compact arrays undone |
+| Pushes | received over HDLC, M-Bus and the wrapper; sent |
+| Transports | HDLC, TCP/UDP wrapper, P1 telegrams (DSMR 2 to 5, eMUCs) |
 
-## Compatibility limits
+## Shown by tests
 
-- HLS-GMAC is the supported high-level authentication mechanism. Asymmetric key agreement,
-  signing and certificate processing for suites 1 and 2 are outside the supported set.
-- General ciphering supports the identified-key form on receive. Wrapped and agreed key
-  information, general signing and V.44 compression return an error.
-- Short-name reads support block transfer. Short-name writes and batched ACTION parameters
-  must fit the supported request forms. Specify each class's short-name method offset.
-- The host supplies HDLC retransmission timing and push scheduling. Below the blocking
-  drivers it also supplies deadlines; `WrapperTransport::set_deadline` covers TCP.
+| | Evidence |
+|---|---|
+| Pushes of installed meters | Seven captures published by other projects: Aidon, Iskraemeco AM550, Kaifa MA304 and Netz NÖ, Kamstrup, Landis+Gyr E450 (two) |
+| Ciphers | NIST vectors for AES-GCM, RFC 3394 for key wrap |
+| Association messages | Published examples of the initiate exchange |
+| Checksums | Published check values |
+| Client and server together | Every service, over memory and sockets |
+| Robustness | Fuzzed decoders and engines, no panic code on Cortex-M |
 
-## Verification
+Two of the captures were encrypted again with made-up names and keys, to protect the owners of the
+meters. They show that framing and content are right, not the cipher.
 
-The suite checks published Initiate encodings, NIST cipher vectors, RFC 3394 key-wrap
-vectors and CRC check values. Integration tests run both engines over in-memory and
-socket transports. CI also fuzzes decoders, builds embedded targets and checks Cortex-M
-release objects for panic symbols.
+## Not shown
 
-Independent meter interoperability has not been verified. In particular, confirm GBT
-window acknowledgements and HDLC segmentation against your peer. ACCESS result lists
-are matched by position, unsigned deltas are increments, and short-name
-`InformationReport` timestamps are returned as received octets.
+**Requests against a meter.** The client and the server have only met each other, so they could share
+a mistake. These points are derived from other sources than the text of the standard. Check them first
+if your meter disagrees:
+
+- how the window and the streaming bit of general block transfer are read
+- the order of the lists in an ACCESS response
+- how differences in compact profiles are added
+
+Please [report](https://github.com/hupe1980/dlms-cosem-kit/issues) what you find with a real meter,
+also when it works.
+
+**An audit.** Nobody outside the project has reviewed the security.
+
+## Not supported
+
+- Signatures, key agreement and certificates of suites 1 and 2
+- HLS with MD5, SHA-1, SHA-256, ECDSA or a manufacturer's own mechanism; HLS with short names
+- `general-ciphering`, `general-signing` and compression
+- Pushes of some Czech meters that leave out type tags
+- Mode E of the optical port
+- An async client: use `ClientSession`
+- Push schedules

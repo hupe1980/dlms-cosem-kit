@@ -148,15 +148,11 @@ impl InvokeId {
     pub const fn is_high_priority(self) -> bool {
         self.0 & 0x80 != 0
     }
-
-    /// The same invoke id at high priority.
-    #[must_use]
-    pub const fn with_high_priority(self) -> Self {
-        Self(self.0 | 0x80)
-    }
 }
 
 /// The four-byte invoke id and priority used by the ACCESS and notification services.
+///
+/// The low 24 bits are the id and the high four bits are flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LongInvokeId(pub u32);
 
@@ -176,19 +172,31 @@ impl LongInvokeId {
     /// True when a response is expected.
     #[must_use]
     pub const fn is_confirmed(self) -> bool {
-        self.0 & 0x2000_0000 != 0
+        self.0 & 0x4000_0000 != 0
     }
 
     /// True when the sender marked the message self-descriptive.
     #[must_use]
     pub const fn is_self_descriptive(self) -> bool {
+        self.0 & 0x1000_0000 != 0
+    }
+
+    /// True when the operations after the first failed one must not run.
+    #[must_use]
+    pub const fn breaks_on_error(self) -> bool {
+        self.0 & 0x2000_0000 != 0
+    }
+
+    /// True when the request asked for high priority.
+    #[must_use]
+    pub const fn is_high_priority(self) -> bool {
         self.0 & 0x8000_0000 != 0
     }
 
     /// The same id, marked confirmed.
     #[must_use]
     pub const fn confirmed(self) -> Self {
-        Self(self.0 | 0x2000_0000)
+        Self(self.0 | 0x4000_0000)
     }
 }
 
@@ -226,15 +234,22 @@ mod tests {
         assert_eq!(i.id(), 3);
         assert!(i.is_confirmed());
         assert!(!i.is_high_priority());
-        assert!(i.with_high_priority().is_high_priority());
+        assert!(InvokeId(0xC3).is_high_priority());
         assert_eq!(i.0, 0x43);
     }
 
     #[test]
     fn long_invoke_id_bits() {
-        let i = LongInvokeId::new(0x01_0203).confirmed();
-        assert_eq!(i.id(), 0x01_0203);
-        assert!(i.is_confirmed());
-        assert!(!i.is_self_descriptive());
+        let flags = |v| {
+            let i = LongInvokeId(v);
+            assert_eq!(i.id(), 0x01_0203);
+            [i.is_self_descriptive(), i.breaks_on_error(), i.is_confirmed(), i.is_high_priority()]
+        };
+        assert_eq!(flags(0x0001_0203), [false; 4]);
+        assert_eq!(flags(0x1001_0203), [true, false, false, false]);
+        assert_eq!(flags(0x2001_0203), [false, true, false, false]);
+        assert_eq!(flags(0x4001_0203), [false, false, true, false]);
+        assert_eq!(flags(0x8001_0203), [false, false, false, true]);
+        assert_eq!(LongInvokeId::new(0x01_0203).confirmed().0, 0x4001_0203);
     }
 }

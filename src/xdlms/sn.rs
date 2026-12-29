@@ -5,9 +5,9 @@
 //! number**. An installed base of meters built before logical names became universal
 //! speaks it, and nothing else.
 //!
-//! [`ReadRequest`], [`WriteRequest`], [`UnconfirmedWriteRequest`] and
-//! [`InformationReportRequest`] are the four services. All are lists, and all address
-//! their targets through [`VariableAccess`].
+//! [`ReadRequest`], [`WriteRequest`] and [`InformationReportRequest`] are the services. All
+//! are lists, and all address their targets through [`VariableAccess`]. An unconfirmed write
+//! is a [`WriteRequest`] under its own tag, and gets no answer.
 //!
 //! There is no ACTION service: a method is invoked by *writing* its short name, with the
 //! value as the parameter. [`crate::cosem::ShortName`] turns a base name into a short
@@ -27,11 +27,6 @@ pub type ObjectName = u16;
 
 /// The base name of the current association object in a short-name logical device.
 pub const CURRENT_ASSOCIATION_SN: ObjectName = 0xFA00;
-
-/// How far apart consecutive attributes of one object sit.
-///
-/// Confirmed twice: attribute *n* of an object based at `x` is `x + (n − 1) × 8`.
-pub const ATTRIBUTE_STRIDE: u16 = 8;
 
 /// What a Read, Write or report entry addresses.
 ///
@@ -320,32 +315,6 @@ impl Encode for WriteResponse<'_> {
 impl<'a> Decode<'a> for WriteResponse<'a> {
     fn decode(r: &mut Reader<'a>) -> Result<Self> {
         Ok(Self { results: List::decode(r)? })
-    }
-}
-
-/// A write the server does not answer.
-///
-/// The same body as [`WriteRequest`] under a tag of its own. Worth having as a distinct
-/// type rather than a flag: a caller that sends one must not then wait for a reply, and
-/// a type that cannot produce a response is how that is said.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct UnconfirmedWriteRequest<'a> {
-    /// What to write to, in order.
-    pub specification: List<'a, VariableAccess<'a>>,
-    /// The values, in the same order.
-    pub values: List<'a, Data<'a>>,
-}
-
-impl Encode for UnconfirmedWriteRequest<'_> {
-    fn encode(&self, w: &mut dyn Writer) -> Result<()> {
-        self.specification.encode(w)?;
-        self.values.encode(w)
-    }
-}
-
-impl<'a> Decode<'a> for UnconfirmedWriteRequest<'a> {
-    fn decode(r: &mut Reader<'a>) -> Result<Self> {
-        Ok(Self { specification: List::decode(r)?, values: List::decode(r)? })
     }
 }
 

@@ -11,9 +11,7 @@ use super::notify::{DataNotification, EventNotification};
 use super::protection::{CipheredService, GeneralCiphering, GeneralGloCiphering, GeneralSigning};
 use super::service::{ActionRequest, ActionResponse, GetRequest, GetResponse, SetRequest, SetResponse};
 #[cfg(feature = "sn")]
-use super::sn::{
-    InformationReportRequest, ReadRequest, ReadResponse, UnconfirmedWriteRequest, WriteRequest, WriteResponse,
-};
+use super::sn::{InformationReportRequest, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use super::tag::{ApduTag, Protection};
 
 /// Anything the application layer can send.
@@ -64,7 +62,7 @@ pub enum Apdu<'a> {
     WriteResponse(WriteResponse<'a>),
     #[cfg(feature = "sn")]
     #[allow(missing_docs)]
-    UnconfirmedWriteRequest(UnconfirmedWriteRequest<'a>),
+    UnconfirmedWriteRequest(WriteRequest<'a>),
     #[cfg(feature = "sn")]
     #[allow(missing_docs)]
     InformationReportRequest(InformationReportRequest<'a>),
@@ -276,9 +274,7 @@ impl<'a> Decode<'a> for Apdu<'a> {
             #[cfg(feature = "sn")]
             ApduTag::WriteResponse => Self::WriteResponse(WriteResponse::decode(r)?),
             #[cfg(feature = "sn")]
-            ApduTag::UnconfirmedWriteRequest => {
-                Self::UnconfirmedWriteRequest(UnconfirmedWriteRequest::decode(r)?)
-            }
+            ApduTag::UnconfirmedWriteRequest => Self::UnconfirmedWriteRequest(WriteRequest::decode(r)?),
             #[cfg(feature = "sn")]
             ApduTag::InformationReportRequest => {
                 Self::InformationReportRequest(InformationReportRequest::decode(r)?)

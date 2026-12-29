@@ -78,27 +78,23 @@ pub trait ObjectStore {
     ///
     /// The default refuses everything, so a store that forgets to implement it exposes
     /// nothing rather than everything.
+    ///
+    /// The protection flags are enforced: a request or a reply without a protection this
+    /// asks for is refused. The signature flags are never met, because nothing here signs.
     fn attribute_access(&self, _class_id: u16, _logical_name: Obis, _attribute_id: i8) -> AttributeAccess {
         AttributeAccess::empty()
     }
 
-    /// What this association may do with a method.
+    /// What this association may do with a method. Its flags work as for
+    /// [`ObjectStore::attribute_access`].
     fn method_access(&self, _class_id: u16, _logical_name: Obis, _method_id: i8) -> MethodAccess {
         MethodAccess::empty()
     }
 
     /// Which attribute or method a **short name** addresses.
     ///
-    /// Only a short-name association ever asks. The mapping is the store's because it is
-    /// the store's to define: a short name is an object's base name plus an offset, the
-    /// base names are this device's own choice, and the offset at which a class's methods
-    /// start is a per-class constant from the Blue Book that this crate deliberately does
-    /// not guess at ([`crate::cosem::ShortName`]).
-    ///
-    /// The default answers `None` for everything, so a store that says nothing hosts no
-    /// short names — the same rule as [`ObjectStore::attribute_access`], and for the same
-    /// reason. A store with a table of [`crate::cosem::ShortName`] implements this in one
-    /// line with [`crate::cosem::sn::resolve`].
+    /// The default knows none. With a table of [`crate::cosem::ShortName`], this is one call of
+    /// [`crate::cosem::sn::resolve`].
     #[cfg(feature = "sn")]
     fn resolve_short_name(&self, _name: u16) -> Option<crate::cosem::ShortNameTarget> {
         None
@@ -106,19 +102,9 @@ pub trait ObjectStore {
 
     /// Record what the server was asked to do and what came of it.
     ///
-    /// Called for every association attempt, every attribute read and write and every
-    /// method invocation, **after** the outcome is known and including the refusals —
-    /// the framework decides access, so a store that only saw the calls it was asked to
-    /// service would never learn that anything had been denied.
-    ///
-    /// The default does nothing, so a store that does not want a trail pays nothing for
-    /// one. It lives here rather than behind a separate generic parameter because
-    /// auditing and serving are the same object's business: a meter that records a
-    /// breaker operation wants it in the same flash transaction as the operation.
-    ///
-    /// This is not a write-ahead log. The event is recorded after the fact, so a device
-    /// that must have the record on disk *before* the relay moves has to do that inside
-    /// [`ObjectStore::invoke_method`], where it has the ordering guarantee.
+    /// Called for each association attempt, read, write and method, refusals included, **after**
+    /// the outcome is known. A device that must have the record stored before it acts writes it
+    /// inside [`ObjectStore::invoke_method`]. The default does nothing.
     fn audit(&mut self, _event: AuditEvent) {}
 }
 
@@ -145,7 +131,7 @@ pub enum AuditEvent {
     /// The client released the association.
     Released,
     /// An association, or one still in its handshake, ended without a release: the
-    /// caller reset the server because the link dropped.
+    /// caller reset the server, or the client sent another AARQ.
     Abandoned,
     /// An attribute was read, or refused.
     AttributeRead {

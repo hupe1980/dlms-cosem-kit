@@ -14,8 +14,8 @@
 //! // `link` is a `transport::WrapperTransport`, a `transport::HdlcTransport`, or your own.
 //! fn read_energy(link: impl Transport) -> Result<(), ClientError> {
 //!     let mut meter: Client<_, _> =
-//!         Client::connect(link, ClientConfig::default(), RustCryptoProvider::os(KeyRing::default()))?;
-//!     let energy = meter.read_scaled(3, Obis::new(1, 0, 1, 8, 0, 255))?;
+//!         Client::connect(link, ClientConfig::default(), RustCryptoProvider::os(KeyRing::default(), 0))?;
+//!     let energy = meter.read_register(3, Obis::new(1, 0, 1, 8, 0, 255))?;
 //!     println!("{energy}");
 //!     meter.release()?;
 //!     Ok(())
@@ -29,14 +29,20 @@ use std::vec::Vec;
 use crate::acse::{AssociationResult, Diagnostic, ReleaseResponseReason};
 use crate::axdr::{Data, DataBuf, ScaledValue, Unit};
 use crate::codec::{Decode, Encode, Error, ErrorKind, SliceWriter, Writer};
+use crate::cosem::{CaptureObject, EntryDescriptor, RangeDescriptor};
 use crate::obis::Obis;
 use crate::security::CryptoProvider;
 use crate::xdlms::{
-    ActionResult, ApduTag, AttributeDescriptor, AttributeDescriptorWithSelection, Conformance,
-    DataAccessResult, ExceptionResponse, GbtSender, InitiateResponse, MethodDescriptor, SelectiveAccess,
+    AccessResponseSpecification, ActionResponseWithOptionalData, ActionResult, ApduTag, AttributeDescriptor,
+    AttributeDescriptorWithSelection, Conformance, DataAccessResult, ExceptionResponse, GbtSender,
+    GetDataResult, InitiateResponse, List, MAX_ACCESS_ITEMS, MethodDescriptor, SelectiveAccess,
 };
+#[cfg(feature = "sn")]
+use crate::xdlms::{ReadResult, VariableAccess, WriteResult};
 
-use super::{AssociationStep, ClientConfig, ClientSession, Response};
+use super::profile::RowOrder;
+use super::{AccessItem, AssociationStep, ClientConfig, ClientSession, Notification, Response};
+use super::{Profile, ProfileRange};
 
 /// Something that carries one APDU at a time to a meter and back.
 ///
@@ -55,6 +61,9 @@ pub trait Transport {
     fn send(&mut self, apdu: &[u8]) -> io::Result<()>;
 
     /// Receive one APDU into `buf`, returning its length.
+    ///
+    /// The client reads on past late replies and notifications, so a limit on time belongs
+    /// here.
     ///
     /// # Errors
     /// When the link fails, times out, or delivers an APDU larger than `buf`.
@@ -131,6 +140,15 @@ pub enum ClientError {
     /// The association has already ended on this side, after a transfer that had to be
     /// abandoned. Nothing was sent. Connect again.
     NotAssociated,
+    /// The meter did not agree to a service the call needs. Nothing was sent.
+    NotOffered(Conformance),
+    /// The request does not fit the largest APDU the meter takes. Nothing was sent.
+    RequestTooLarge {
+        /// The meter's limit in bytes.
+        limit: usize,
+    },
+    /// The method ran, but the meter refused to give what it returned.
+    NoReturnValue(DataAccessResult),
     /// A response of a kind the request cannot have.
     Unexpected,
 }
@@ -164,6 +182,11 @@ impl core::fmt::Display for ClientError {
             }
             Self::ReleaseRefused(r) => write!(f, "the meter refused the release: {r:?}"),
             Self::NotAssociated => f.write_str("the association has ended; connect again"),
+            Self::NotOffered(c) => write!(f, "the meter does not offer {c:?}"),
+            Self::RequestTooLarge { limit } => {
+                write!(f, "the request exceeds the {limit} bytes the meter takes")
+            }
+            Self::NoReturnValue(r) => write!(f, "the method ran; its return value was refused: {r:?}"),
             Self::Unexpected => f.write_str("a response of the wrong kind"),
         }
     }
@@ -209,7 +232,27 @@ struct Buffers {
     frame: Vec<u8>,
 }
 
+/// What one method of an [`action_list`](Client::action_list) did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionOutcome {
+    /// Whether it ran.
+    pub result: ActionResult,
+    /// What it returned, if anything, or why the meter will not say.
+    pub value: Option<Result<DataBuf, DataAccessResult>>,
+}
+
+/// What a [`Client`] calls with everything the meter sends unasked.
+type OnNotification = std::boxed::Box<dyn FnMut(Notification<'_>) + Send>;
+
+/// How many late replies in a row a call reads past before it gives up.
+const MAX_STALE: usize = 64;
+
 /// A blocking DLMS client over a [`Transport`].
+///
+/// A reply that comes after its call has timed out is recognised by its invoke id and
+/// skipped, so the client stays usable after a timeout. The short-name services have no
+/// invoke id: there a failed exchange ends the association, and the next call returns
+/// [`ClientError::NotAssociated`].
 ///
 /// `N` is the session's request buffer: the largest request it builds before block
 /// transfer takes over. Single-value reads accept at most 64 KiB of encoded A-XDR data
@@ -223,6 +266,7 @@ pub struct Client<T, P, const N: usize = 1024> {
     transport: T,
     bufs: Buffers,
     value_limit: usize,
+    on_notification: Option<OnNotification>,
 }
 
 impl<T, P: CryptoProvider, const N: usize> core::fmt::Debug for Client<T, P, N> {
@@ -240,6 +284,10 @@ impl<T, P: CryptoProvider, const N: usize> core::fmt::Debug for Client<T, P, N> 
 /// Default limit in encoded result bytes.
 const DEFAULT_RESPONSE_CAPACITY: usize = 64 * 1024;
 
+/// An attribute descriptor in a list, with its selective-access flag. A method descriptor
+/// is one byte shorter.
+const LISTED_ATTRIBUTE: usize = 10;
+
 /// What the GBT block header costs around its data, worst case.
 const GBT_HEADER_MAX: usize = 1 + 1 + 2 + 2 + 3;
 
@@ -251,21 +299,37 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
     ///
     /// # Errors
     /// [`ClientError::Rejected`] or [`ClientError::Exception`] when the meter refuses;
-    /// [`ClientError::Protocol`] when its proof does not verify; [`ClientError::Io`].
+    /// [`ClientError::Protocol`] when its proof does not verify; [`ClientError::Io`]. The
+    /// link is closed on every one of them.
     pub fn connect(transport: T, config: ClientConfig, provider: P) -> Result<Self, ClientError> {
-        let frame_len = usize::from(config.max_pdu_size).max(256).saturating_add(64);
+        // Zero announces no limit; the wrapper's length field still sets one.
+        let largest = if config.max_pdu_size == 0 { u16::MAX } else { config.max_pdu_size.max(256) };
+        let frame_len = usize::from(largest).saturating_add(64);
         let mut client = Self {
-            session: ClientSession::new(config, provider),
+            session: ClientSession::new(config, provider)?,
             transport,
             value_limit: DEFAULT_RESPONSE_CAPACITY,
+            on_notification: None,
             bufs: Buffers {
                 request: vec![0; N.saturating_add(64)],
                 response: vec![0; frame_len],
                 frame: vec![0; frame_len],
             },
         };
-        client.associate()?;
+        if let Err(e) = client.associate() {
+            // The reason is worth more than whatever closing the link may add to it.
+            let _ = client.transport.close();
+            return Err(e);
+        }
         Ok(client)
+    }
+
+    /// Call `handler` with everything the meter sends unasked. It runs inside whichever
+    /// call is reading at the time. Without a handler, notifications are skipped.
+    ///
+    /// In a ciphered association only notifications that verify are passed on.
+    pub fn on_notification(&mut self, handler: impl FnMut(Notification<'_>) + Send + 'static) {
+        self.on_notification = Some(std::boxed::Box::new(handler));
     }
 
     /// Set the maximum encoded value size for a GET, including its A-XDR type tag.
@@ -289,13 +353,11 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
 
     fn associate(&mut self) -> Result<(), ClientError> {
         let n = self.session.associate_request(&mut self.bufs.request)?;
-        self.transport.send(self.bufs.request.get(..n).unwrap_or(&[]))?;
-        let m = self.transport.recv(&mut self.bufs.frame)?;
+        let m = self.handshake(n)?;
         let mut step = self.session.handle_associate_response(self.bufs.frame.get(..m).unwrap_or(&[]))?;
         if step == AssociationStep::HlsReplyRequired {
             let n = self.session.hls_reply_request(&mut self.bufs.request)?;
-            self.transport.send(self.bufs.request.get(..n).unwrap_or(&[]))?;
-            let m = self.transport.recv(&mut self.bufs.frame)?;
+            let m = self.handshake(n)?;
             step = self.session.handle_hls_reply_response(self.bufs.frame.get(..m).unwrap_or(&[]))?;
         }
         match step {
@@ -307,6 +369,20 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
             // A second "reply required" is a meter that will not finish the handshake.
             AssociationStep::HlsReplyRequired => Err(ClientError::Unexpected),
         }
+    }
+
+    /// Send `request[..n]` and receive the answer, past anything the meter pushes
+    /// meanwhile: before the association stands, nothing says who sent it.
+    fn handshake(&mut self, n: usize) -> Result<usize, ClientError> {
+        self.transport.send(self.bufs.request.get(..n).unwrap_or(&[]))?;
+        for _ in 0..MAX_STALE {
+            let m = self.transport.recv(&mut self.bufs.frame)?;
+            let tag = self.bufs.frame.first().copied().and_then(ApduTag::from_u8);
+            if !tag.is_some_and(is_push) {
+                return Ok(m);
+            }
+        }
+        Err(ClientError::Unexpected)
     }
 
     /// Read an attribute.
@@ -374,17 +450,37 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         )
     }
 
-    /// Read several attributes in one round trip, one result each.
+    /// Read several attributes, one result each, in as few round trips as the meter allows.
     ///
-    /// A refused attribute does not fail the call: its slot holds the reason.
+    /// A list too long for the meter's APDU size is split, and a meter that does not offer
+    /// multiple references is asked for one attribute at a time. A refused attribute does
+    /// not fail the call: its slot holds the reason.
     ///
     /// # Errors
-    /// When the whole request fails.
+    /// When a whole request fails.
     pub fn get_list(
         &mut self,
         attributes: &[AttributeDescriptor],
     ) -> Result<Vec<Result<DataBuf, DataAccessResult>>, ClientError> {
-        self.ensure_associated()?;
+        self.require(Conformance::GET)?;
+        let mut out = Vec::with_capacity(attributes.len());
+        if self.offers(Conformance::MULTIPLE_REFERENCES) {
+            for chunk in attributes.chunks((self.list_room() / LISTED_ATTRIBUTE).max(1)) {
+                self.get_batch(chunk, &mut out)?;
+            }
+        } else {
+            for attribute in attributes {
+                out.push(refusable(self.get(*attribute))?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_batch(
+        &mut self,
+        attributes: &[AttributeDescriptor],
+        out: &mut Vec<Result<DataBuf, DataAccessResult>>,
+    ) -> Result<(), ClientError> {
         let items: Vec<_> = attributes
             .iter()
             .map(|d| AttributeDescriptorWithSelection { descriptor: *d, access: None })
@@ -404,7 +500,7 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
                     if !last {
                         return Ok(Step::Send(session.get_next_block_request(number, request)?));
                     }
-                    crate::xdlms::List::<crate::xdlms::GetDataResult<'_>>::from_bytes(&blocks.bytes)?
+                    List::<GetDataResult<'_>>::from_bytes(&blocks.bytes)?
                 }
                 Response::DataError(e) => return Err(ClientError::Refused(e)),
                 _ => return Err(ClientError::Unexpected),
@@ -412,41 +508,108 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
             if results.len() != attributes.len() {
                 return Err(ClientError::Unexpected);
             }
-            let mut out = Vec::with_capacity(results.len());
             for result in results.iter() {
                 out.push(match result?.value() {
                     Ok(d) => Ok(DataBuf::from_data(&d)?),
                     Err(e) => Err(e),
                 });
             }
-            Ok(Step::Done(out))
+            Ok(Step::Done(()))
         })
     }
 
-    /// Read a register's value with its scaler and unit — the attribute pair a register,
-    /// an extended register and a demand register (classes 3, 4, 5) all carry as 2 and 3 —
-    /// in one round trip.
+    /// Read the value of a register with its scaler and unit: a register (class 3), an
+    /// extended register (class 4), or the current average of a demand register (class 5).
+    ///
+    /// One round trip where the meter offers multiple references, two otherwise.
     ///
     /// # Errors
-    /// When either attribute is refused, or is not the shape a register's is.
-    pub fn read_scaled(&mut self, class_id: u16, logical_name: Obis) -> Result<ScaledValue, ClientError> {
-        let attrs = [
-            AttributeDescriptor::new(class_id, logical_name, 2),
-            AttributeDescriptor::new(class_id, logical_name, 3),
-        ];
-        let mut results = self.get_list(&attrs)?.into_iter();
-        let value = results.next().ok_or(ClientError::Unexpected)?.map_err(ClientError::Refused)?;
-        let scaler_unit = results.next().ok_or(ClientError::Unexpected)?.map_err(ClientError::Refused)?;
-        let value = value.as_i64().ok_or(ClientError::Refused(DataAccessResult::TypeUnmatched))?;
+    /// [`ClientError::Refused`] when the meter refuses either attribute;
+    /// [`ClientError::Unexpected`] when the value is not an integer or the unit not a
+    /// scaler and unit; [`ErrorKind::Unsupported`] for any other class.
+    pub fn read_register(&mut self, class_id: u16, logical_name: Obis) -> Result<ScaledValue, ClientError> {
+        let scaler_unit = match class_id {
+            3 | 4 => 3,
+            // A demand register has two values, current and last average, before the unit.
+            5 => 4,
+            _ => return Err(ClientError::Protocol(Error::new(ErrorKind::Unsupported, 0))),
+        };
+        let attributes =
+            [2, scaler_unit].map(|attribute| AttributeDescriptor::new(class_id, logical_name, attribute));
+        let mut results = self.get_list(&attributes)?.into_iter();
+        let mut next = || results.next().ok_or(ClientError::Unexpected)?.map_err(ClientError::Refused);
+        let (value, scaler_unit) = (next()?, next()?);
         let [scaler, unit] = scaler_unit.as_structure().unwrap_or(&[]) else {
-            return Err(ClientError::Refused(DataAccessResult::TypeUnmatched));
+            return Err(ClientError::Unexpected);
         };
         let scaler = scaler.as_i64().and_then(|s| i8::try_from(s).ok());
         let unit = unit.as_i64().and_then(|u| u8::try_from(u).ok());
-        match (scaler, unit) {
-            (Some(s), Some(u)) => Ok(ScaledValue::new(value, s, Unit(u))),
-            _ => Err(ClientError::Refused(DataAccessResult::TypeUnmatched)),
+        match (value.as_i64(), scaler, unit) {
+            (Some(v), Some(s), Some(u)) => Ok(ScaledValue::new(v, s, Unit(u))),
+            _ => Err(ClientError::Unexpected),
         }
+    }
+
+    /// Read a profile (class 7): what its columns are, how it captures and sorts, and the rows
+    /// in `range` with the time and one absolute value per column.
+    ///
+    /// ```no_run
+    /// # use dlms_cosem_kit::axdr::DateTime;
+    /// # use dlms_cosem_kit::client::{Client, ClientError, ProfileRange, Transport};
+    /// # use dlms_cosem_kit::obis::Obis;
+    /// # use dlms_cosem_kit::security::CryptoProvider;
+    /// # fn f(meter: &mut Client<impl Transport, impl CryptoProvider>, from: DateTime, to: DateTime)
+    /// # -> Result<(), ClientError> {
+    /// let load = meter.read_profile(Obis::new(1, 0, 99, 1, 0, 255), ProfileRange::Between(from, to))?;
+    /// let import = load.column(Obis::new(1, 0, 1, 8, 0, 255), 2);
+    /// for row in &load.rows {
+    ///     println!("{:?} {:?}", row.time, import.and_then(|c| row.values.get(c)));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// [`ClientError::Refused`] when the meter refuses the columns or the buffer;
+    /// [`ClientError::NotOffered`] when it does not offer selective access and `range` is
+    /// not [`ProfileRange::All`]; [`ClientError::ResponseTooLarge`] when the rows exceed
+    /// the limit set with [`Client::with_response_capacity`].
+    pub fn read_profile(&mut self, logical_name: Obis, range: ProfileRange) -> Result<Profile, ClientError> {
+        let attribute = |id| AttributeDescriptor::new(7, logical_name, id);
+        let mut results = self.get_list(&[3, 4, 5, 6].map(attribute))?.into_iter();
+        let mut next = || results.next().ok_or(ClientError::Unexpected);
+        let columns = next()?.map_err(ClientError::Refused)?;
+        let columns =
+            CaptureObject::list(&Data::from_bytes(&encode(&columns)?)?)?.collect::<Result<_, _>>()?;
+        // The rest only serves to work out a time that a row leaves out.
+        let period = next()?.ok().and_then(|p| u32::try_from(p.as_u64()?).ok()).filter(|p| *p > 0);
+        let method = next()?.ok().and_then(|m| m.as_u64());
+        let by_clock = match next()? {
+            Ok(object) => CaptureObject::from_data(&Data::from_bytes(&encode(&object)?)?)
+                .is_ok_and(|o| o.is_clock_time()),
+            Err(_) => false,
+        };
+        let order = RowOrder::new(method, by_clock);
+
+        let mut selector = [0u8; 96];
+        let access = match range {
+            ProfileRange::All => None,
+            ProfileRange::Between(from, to) => {
+                Some(RangeDescriptor::by_clock(from, to).to_selective_access(&mut selector)?)
+            }
+            ProfileRange::Entries(from, to) => {
+                Some(EntryDescriptor::entries(from, to).to_selective_access(&mut selector)?)
+            }
+        };
+        let mut blocks = Blocks::new(Vec::new(), self.value_limit);
+        self.read_value(
+            attribute(2),
+            access,
+            &mut blocks,
+            |bytes, _, encoded| Ok(bytes.write_bytes(encoded)?),
+            |_| Ok(()),
+        )?;
+        Ok(Profile::decode(columns, period, order, &blocks.bytes)?)
     }
 
     /// Write an attribute. A value too large for one APDU is sent in blocks.
@@ -454,17 +617,41 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
     /// # Errors
     /// [`ClientError::Refused`] with the meter's reason; any transport or protocol error.
     pub fn set(&mut self, attribute: AttributeDescriptor, value: &Data<'_>) -> Result<(), ClientError> {
-        self.ensure_associated()?;
-        let encoded = encode(value)?;
-        let whole = self.session.set_request(attribute, None, *value, &mut self.bufs.request);
+        self.write_value(attribute, None, value)
+    }
+
+    /// Write the part of an attribute that `access` selects.
+    ///
+    /// # Errors
+    /// As [`Client::set`].
+    pub fn set_selected(
+        &mut self,
+        attribute: AttributeDescriptor,
+        access: SelectiveAccess<'_>,
+        value: &Data<'_>,
+    ) -> Result<(), ClientError> {
+        self.require(Conformance::SELECTIVE_ACCESS)?;
+        self.write_value(attribute, Some(access), value)
+    }
+
+    fn write_value(
+        &mut self,
+        attribute: AttributeDescriptor,
+        access: Option<SelectiveAccess<'_>>,
+        value: &Data<'_>,
+    ) -> Result<(), ClientError> {
+        self.require(Conformance::SET)?;
+        let whole = self.session.set_request(attribute, access, *value, &mut self.bufs.request);
         let n = match whole {
-            Ok(n) if self.fits(n) || self.gbt() => n,
+            Ok(n) if self.carries(n) => n,
             // Too large for one APDU and no GBT: the service's own block form, if agreed.
             Ok(_) | Err(Error { kind: ErrorKind::BufferTooSmall { .. }, .. }) => {
-                let mut sender = self.session.set_transfer(attribute, None, &encoded)?;
+                self.require(Conformance::BLOCK_TRANSFER_WITH_SET_OR_WRITE)?;
+                let encoded = encode(value)?;
+                let mut sender = self.session.set_transfer(attribute, access, &encoded)?;
                 let n = self.session.next_block_request(&mut sender, &mut self.bufs.request)?;
                 return self.run(n, self.value_limit, |session, response, request, _| match response {
-                    Response::BlockAccepted { .. } => {
+                    Response::BlockAccepted { .. } if !sender.is_done() => {
                         Ok(Step::Send(session.next_block_request(&mut sender, request)?))
                     }
                     Response::Ok => Ok(Step::Done(())),
@@ -481,23 +668,65 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         })
     }
 
+    /// Write several attributes, one result each, in as few round trips as the meter
+    /// allows. Lists are split as [`Client::get_list`] splits them.
+    ///
+    /// # Errors
+    /// When a whole request fails. Attributes before it may have been written.
+    pub fn set_list(
+        &mut self,
+        items: &[(AttributeDescriptor, Data<'_>)],
+    ) -> Result<Vec<Result<(), DataAccessResult>>, ClientError> {
+        self.require(Conformance::SET)?;
+        let mut out = Vec::with_capacity(items.len());
+        let mut rest = items;
+        while !rest.is_empty() {
+            let sizes = rest.iter().map(|(_, v)| v.encoded_len().saturating_add(LISTED_ATTRIBUTE));
+            let (chunk, after) = rest.split_at_checked(self.batch(sizes)).unwrap_or((rest, &[]));
+            rest = after;
+            if let [(attribute, value)] = chunk {
+                out.push(refusable(self.set(*attribute, value))?);
+                continue;
+            }
+            let attributes: Vec<_> = chunk
+                .iter()
+                .map(|(d, _)| AttributeDescriptorWithSelection { descriptor: *d, access: None })
+                .collect();
+            let values: Vec<_> = chunk.iter().map(|(_, v)| *v).collect();
+            let n = self.session.set_request_with_list(&attributes, &values, &mut self.bufs.request)?;
+            self.run(n, self.value_limit, |_, response, _, _| match response {
+                Response::ResultList(results) if results.len() == chunk.len() => {
+                    for result in results.iter() {
+                        out.push(result?.ok());
+                    }
+                    Ok(Step::Done(()))
+                }
+                Response::DataError(e) => Err(ClientError::Refused(e)),
+                _ => Err(ClientError::Unexpected),
+            })?;
+        }
+        Ok(out)
+    }
+
     /// Invoke a method, returning what it returned. A parameter too large for one APDU is
     /// sent in blocks, and so is a return value too large for one.
     ///
     /// # Errors
-    /// [`ClientError::ActionFailed`] with the method's result; any transport or protocol
-    /// error.
+    /// [`ClientError::ActionFailed`] with the method's result;
+    /// [`ClientError::NoReturnValue`] when it ran and the meter refused the return value;
+    /// any transport or protocol error.
     pub fn action(
         &mut self,
         method: MethodDescriptor,
         parameter: Option<&Data<'_>>,
     ) -> Result<Option<DataBuf>, ClientError> {
-        self.ensure_associated()?;
+        self.require(Conformance::ACTION)?;
         let whole = self.session.action_request(method, parameter.copied(), &mut self.bufs.request);
         let mut blocks = Blocks::new(Vec::new(), self.value_limit);
         let n = match whole {
-            Ok(n) if self.fits(n) || self.gbt() => n,
+            Ok(n) if self.carries(n) => n,
             Ok(_) | Err(Error { kind: ErrorKind::BufferTooSmall { .. }, .. }) => {
+                self.require(Conformance::BLOCK_TRANSFER_WITH_ACTION)?;
                 let encoded = encode(parameter.ok_or(ClientError::Unexpected)?)?;
                 let mut sender = self.session.action_transfer(method, &encoded)?;
                 let n = self.session.next_block_request(&mut sender, &mut self.bufs.request)?;
@@ -513,6 +742,237 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         self.run(n, self.value_limit, |session, response, request, plain| {
             action_outcome(session, response, request, &mut blocks, plain)
         })
+    }
+
+    /// Invoke several methods in order, one outcome each, in as few round trips as the
+    /// meter allows. Lists are split as [`Client::get_list`] splits them.
+    ///
+    /// # Errors
+    /// When a whole request fails. Methods before it may have run.
+    pub fn action_list(
+        &mut self,
+        items: &[(MethodDescriptor, Option<Data<'_>>)],
+    ) -> Result<Vec<ActionOutcome>, ClientError> {
+        self.require(Conformance::ACTION)?;
+        let mut out = Vec::with_capacity(items.len());
+        let mut rest = items;
+        while !rest.is_empty() {
+            let sizes =
+                rest.iter().map(|(_, p)| p.map_or(1, |p| p.encoded_len()).saturating_add(LISTED_ATTRIBUTE));
+            let (chunk, after) = rest.split_at_checked(self.batch(sizes)).unwrap_or((rest, &[]));
+            rest = after;
+            if let [(method, parameter)] = chunk {
+                out.push(match self.action(*method, parameter.as_ref()) {
+                    Ok(value) => ActionOutcome { result: ActionResult::Success, value: value.map(Ok) },
+                    Err(ClientError::NoReturnValue(e)) => {
+                        ActionOutcome { result: ActionResult::Success, value: Some(Err(e)) }
+                    }
+                    Err(ClientError::ActionFailed(result)) => ActionOutcome { result, value: None },
+                    Err(e) => return Err(e),
+                });
+                continue;
+            }
+            self.action_batch(chunk, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn action_batch(
+        &mut self,
+        items: &[(MethodDescriptor, Option<Data<'_>>)],
+        out: &mut Vec<ActionOutcome>,
+    ) -> Result<(), ClientError> {
+        let methods: Vec<_> = items.iter().map(|(m, _)| *m).collect();
+        let parameters: Vec<_> = items.iter().map(|(_, p)| *p).collect();
+        let n = self.session.action_request_with_list(&methods, &parameters, &mut self.bufs.request)?;
+        let limit = self.value_limit;
+        let mut blocks = Blocks::new(Vec::new(), limit);
+        self.run(n, limit, |session, response, request, plain| {
+            let results = match response {
+                Response::ActionResults(results) if blocks.last == 0 => {
+                    blocks.check_size(plain.len().saturating_sub(3), true)?;
+                    results
+                }
+                Response::Block { last, number, data } => {
+                    blocks.push(number, last, data)?;
+                    if !last {
+                        return Ok(Step::Send(session.action_next_block_request(number, request)?));
+                    }
+                    List::<ActionResponseWithOptionalData<'_>>::from_bytes(&blocks.bytes)?
+                }
+                Response::ActionResult { result, .. } if !result.is_success() => {
+                    return Err(ClientError::ActionFailed(result));
+                }
+                _ => return Err(ClientError::Unexpected),
+            };
+            if results.len() != items.len() {
+                return Err(ClientError::Unexpected);
+            }
+            for outcome in results.iter() {
+                let outcome = outcome?;
+                let value = match outcome.return_parameters.map(GetDataResult::value) {
+                    None => None,
+                    Some(Ok(d)) => Some(Ok(DataBuf::from_data(&d)?)),
+                    Some(Err(e)) => Some(Err(e)),
+                };
+                out.push(ActionOutcome { result: outcome.result, value });
+            }
+            Ok(Step::Done(()))
+        })
+    }
+
+    /// Read, write and invoke in one exchange, one outcome and value per item.
+    ///
+    /// The value is `null-data` for a write, and wherever there is none.
+    ///
+    /// # Errors
+    /// [`ClientError::NotOffered`] when the meter has no ACCESS service, which is common;
+    /// any transport or protocol error.
+    pub fn access(
+        &mut self,
+        items: &[AccessItem<'_>],
+    ) -> Result<Vec<(AccessResponseSpecification, DataBuf)>, ClientError> {
+        self.require(Conformance::ACCESS)?;
+        let n = self.session.access_request(items, &mut self.bufs.request)?;
+        self.run(n, self.value_limit, |_, response, _, _| match response {
+            Response::Access { data, results }
+                if data.len() == items.len() && results.len() == items.len() =>
+            {
+                let mut out = Vec::with_capacity(items.len());
+                for (result, value) in results.iter().zip(data.iter()) {
+                    out.push((result?, DataBuf::from_data(&value?)?));
+                }
+                Ok(Step::Done(out))
+            }
+            _ => Err(ClientError::Unexpected),
+        })
+    }
+
+    /// Read attributes by short name, one result each.
+    ///
+    /// # Errors
+    /// When a whole request fails. A failed exchange ends the association: these services
+    /// carry no invoke id, so a late reply could not be told from the next one.
+    #[cfg(feature = "sn")]
+    pub fn read(
+        &mut self,
+        items: &[VariableAccess<'_>],
+    ) -> Result<Vec<Result<DataBuf, DataAccessResult>>, ClientError> {
+        self.require(Conformance::READ)?;
+        let mut out = Vec::with_capacity(items.len());
+        if items.len() > 1 && self.offers(Conformance::MULTIPLE_REFERENCES) {
+            let n = self.session.read_request(items, &mut self.bufs.request)?;
+            let whole = self.run(n, self.value_limit, |_, response, _, _| {
+                let Response::ReadResults(results) = response else {
+                    return Err(ClientError::Unexpected);
+                };
+                if results.len() != items.len() {
+                    // The first block of an answer too long for one APDU.
+                    return if results.len() == 1 {
+                        Ok(Step::Done(false))
+                    } else {
+                        Err(ClientError::Unexpected)
+                    };
+                }
+                for result in results.iter() {
+                    out.push(match result? {
+                        ReadResult::Data(d) => Ok(DataBuf::from_data(&d)?),
+                        ReadResult::Error(e) => Err(e),
+                        _ => return Err(ClientError::Unexpected),
+                    });
+                }
+                Ok(Step::Done(true))
+            })?;
+            if whole {
+                return Ok(out);
+            }
+        }
+        for item in items {
+            out.push(self.read_one(*item)?);
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "sn")]
+    fn read_one(
+        &mut self,
+        item: VariableAccess<'_>,
+    ) -> Result<Result<DataBuf, DataAccessResult>, ClientError> {
+        let n = self.session.read_request(&[item], &mut self.bufs.request)?;
+        let mut blocks = Blocks::new(Vec::new(), self.value_limit);
+        self.run(n, self.value_limit, |session, response, request, _| {
+            let Response::ReadResults(results) = response else {
+                return Err(ClientError::Unexpected);
+            };
+            let mut results = results.iter();
+            let (Some(result), None) = (results.next(), results.next()) else {
+                return Err(ClientError::Unexpected);
+            };
+            match result? {
+                ReadResult::Data(d) if blocks.last == 0 => Ok(Step::Done(Ok(DataBuf::from_data(&d)?))),
+                ReadResult::Error(e) => Ok(Step::Done(Err(e))),
+                ReadResult::Block { last_block, block_number, raw_data } => {
+                    blocks.push(u32::from(block_number), last_block, raw_data)?;
+                    if last_block {
+                        Ok(Step::Done(Ok(DataBuf::parse(&blocks.bytes)?)))
+                    } else {
+                        Ok(Step::Send(session.read_next_block_request(block_number, request)?))
+                    }
+                }
+                _ => Err(ClientError::Unexpected),
+            }
+        })
+    }
+
+    /// Write attributes by short name, or invoke methods, one result each.
+    ///
+    /// # Errors
+    /// As [`Client::read`]; [`ClientError::RequestTooLarge`] when the request does not fit
+    /// one APDU.
+    #[cfg(feature = "sn")]
+    pub fn write(
+        &mut self,
+        items: &[(VariableAccess<'_>, Data<'_>)],
+    ) -> Result<Vec<Result<(), DataAccessResult>>, ClientError> {
+        self.require(Conformance::WRITE)?;
+        let batch = if self.offers(Conformance::MULTIPLE_REFERENCES) { items.len().max(1) } else { 1 };
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(batch) {
+            let names: Vec<_> = chunk.iter().map(|(n, _)| *n).collect();
+            let values: Vec<_> = chunk.iter().map(|(_, v)| *v).collect();
+            let n = self.session.write_request(&names, &values, &mut self.bufs.request)?;
+            self.run(n, self.value_limit, |_, response, _, _| match response {
+                Response::WriteResults(results) if results.len() == chunk.len() => {
+                    for result in results.iter() {
+                        out.push(match result? {
+                            WriteResult::Success => Ok(()),
+                            WriteResult::Error(e) => Err(e),
+                            WriteResult::BlockNumber(_) => return Err(ClientError::Unexpected),
+                        });
+                    }
+                    Ok(Step::Done(()))
+                }
+                _ => Err(ClientError::Unexpected),
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// How many entries of these sizes go into the next request: at least one.
+    fn batch(&self, sizes: impl Iterator<Item = usize>) -> usize {
+        if !self.offers(Conformance::MULTIPLE_REFERENCES) {
+            return 1;
+        }
+        let room = self.list_room();
+        let mut used = 0usize;
+        sizes
+            .take(MAX_ACCESS_ITEMS)
+            .take_while(|size| {
+                used = used.saturating_add(*size);
+                used <= room
+            })
+            .count()
+            .max(1)
     }
 
     /// Release the association, close the link and hand the transport back — only once
@@ -566,15 +1026,11 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
     fn confirm_release(&mut self) -> Result<(), ClientError> {
         self.ensure_associated()?;
         let n = self.session.release_request(&mut self.bufs.request)?;
-        self.transport.send(self.bufs.request.get(..n).unwrap_or(&[]))?;
-        let m = self.transport.recv(&mut self.bufs.frame)?;
-        let frame = self.bufs.frame.get(..m).ok_or(ClientError::Unexpected)?;
-        match self.session.handle_response(frame, &mut self.bufs.response)? {
-            Response::Released { reason: None | Some(ReleaseResponseReason::Normal) } => Ok(()),
+        self.run(n, self.value_limit, |_, response, _, _| match response {
+            Response::Released { reason: None | Some(ReleaseResponseReason::Normal) } => Ok(Step::Done(())),
             Response::Released { reason: Some(reason) } => Err(ClientError::ReleaseRefused(reason)),
-            Response::Exception(e) => Err(ClientError::Exception(e)),
             _ => Err(ClientError::Unexpected),
-        }
+        })
     }
 
     fn ensure_associated(&self) -> Result<(), ClientError> {
@@ -584,14 +1040,22 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         Ok(())
     }
 
-    /// The invocation counter this client will use next.
-    ///
-    /// **Persist it** before the process ends and pass it back as
-    /// [`ClientConfig::invocation_counter`] next time: restarting from an old value under
-    /// an unchanged key repeats GCM nonces, and a repeated nonce leaks the key's
-    /// authentication subkey.
+    fn offers(&self, service: Conformance) -> bool {
+        self.negotiated().is_some_and(|n| n.negotiated_conformance.contains(service))
+    }
+
+    /// Fail before anything is sent when the association cannot carry `service`.
+    fn require(&self, service: Conformance) -> Result<(), ClientError> {
+        self.ensure_associated()?;
+        let agreed = self.negotiated().map_or(Conformance::empty(), |n| n.negotiated_conformance);
+        let missing = service.difference(agreed);
+        if missing.is_empty() { Ok(()) } else { Err(ClientError::NotOffered(missing)) }
+    }
+
+    /// The invocation counter last sent under. **Persist it**, and build the next provider
+    /// with it: a lower value repeats nonces, which gives the authentication subkey away.
     #[must_use]
-    pub const fn invocation_counter(&self) -> u32 {
+    pub fn invocation_counter(&self) -> u32 {
         self.session.invocation_counter()
     }
 
@@ -607,31 +1071,28 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         &self.session
     }
 
-    /// The session underneath, mutably.
-    pub const fn session_mut(&mut self) -> &mut ClientSession<P, N> {
-        &mut self.session
-    }
-
     /// The transport underneath.
     pub const fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }
 
-    fn server_max(&self) -> usize {
-        self.session.negotiated().map_or(usize::MAX, |n| match n.server_max_receive_pdu_size {
-            0 => usize::MAX,
-            size => usize::from(size),
-        })
+    fn max_request_len(&self) -> Option<usize> {
+        self.negotiated().and_then(InitiateResponse::max_request_len)
     }
 
-    fn fits(&self, n: usize) -> bool {
-        n <= self.server_max()
+    /// True when a request of `n` bytes can go out: whole, or as general block transfer.
+    fn carries(&self, n: usize) -> bool {
+        self.max_request_len().is_none_or(|limit| n <= limit)
+            || self.offers(Conformance::GENERAL_BLOCK_TRANSFER)
     }
 
-    fn gbt(&self) -> bool {
-        self.session
-            .negotiated()
-            .is_some_and(|n| n.negotiated_conformance.contains(Conformance::GENERAL_BLOCK_TRANSFER))
+    /// How many bytes of list entries fit one request.
+    fn list_room(&self) -> usize {
+        // APDU tag, request choice, invoke id and two list counts; then the protection.
+        const OVERHEAD: usize = 3 + 3 + 3 + 32;
+        let limit =
+            if self.offers(Conformance::GENERAL_BLOCK_TRANSFER) { None } else { self.max_request_len() };
+        limit.map_or(N, |l| l.min(N)).saturating_sub(OVERHEAD)
     }
 
     /// A value-returning read: whole, in service-level blocks, or over GBT.
@@ -643,7 +1104,8 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
         whole: impl Fn(&mut W, Data<'_>, &[u8]) -> Result<R, ClientError>,
         reassembled: impl Fn(&W) -> Result<R, ClientError>,
     ) -> Result<R, ClientError> {
-        self.ensure_associated()?;
+        let selection = if access.is_some() { Conformance::SELECTIVE_ACCESS } else { Conformance::empty() };
+        self.require(Conformance::GET | selection)?;
         let n = self.session.get_request(attribute, access, &mut self.bufs.request)?;
         self.run(n, blocks.limit, |session, response, request, plain| match response {
             Response::Data(value) if blocks.last == 0 => {
@@ -682,32 +1144,31 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
             &[u8],
         ) -> Result<Step<R>, ClientError>,
     ) -> Result<R, ClientError> {
-        let Self { session, transport, bufs, .. } = self;
-        let server_max = session.negotiated().map_or(usize::MAX, |i| match i.server_max_receive_pdu_size {
-            0 => usize::MAX,
-            size => usize::from(size),
-        });
-        let gbt = session
-            .negotiated()
-            .is_some_and(|i| i.negotiated_conformance.contains(Conformance::GENERAL_BLOCK_TRANSFER));
+        let limit_out = self.max_request_len();
+        let gbt = self.offers(Conformance::GENERAL_BLOCK_TRANSFER);
+        let Self { session, transport, bufs, on_notification, .. } = self;
         let mut pending = Some(n);
+        let mut stale = 0usize;
         loop {
             if let Some(n) = pending.take() {
                 let request = bufs.request.get(..n).unwrap_or(&[]);
-                if n > server_max && gbt {
-                    send_as_gbt(
-                        session,
-                        transport,
-                        request,
-                        server_max,
-                        &mut bufs.frame,
-                        &mut bufs.response,
-                    )?;
-                } else {
-                    transport.send(request)?;
+                match limit_out {
+                    Some(limit) if n > limit && gbt => {
+                        send_as_gbt(session, transport, on_notification, request, limit, &mut bufs.frame)?;
+                    }
+                    Some(limit) if n > limit => return Err(ClientError::RequestTooLarge { limit }),
+                    _ => transport.send(request)?,
                 }
             }
-            let m = transport.recv(&mut bufs.frame)?;
+            let m = match transport.recv(&mut bufs.frame) {
+                Ok(m) => m,
+                Err(e) => {
+                    if !session.numbers_requests() {
+                        session.abandon();
+                    }
+                    return Err(e.into());
+                }
+            };
             let frame = bufs.frame.get(..m).ok_or(ClientError::Unexpected)?;
             let is_gbt = frame.first() == Some(&ApduTag::GeneralBlockTransfer.as_u8());
             // A protected GBT response must be staged until authentication completes.
@@ -731,8 +1192,15 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
                 result => result?,
             };
             match response {
-                Response::Pending => {}
+                Response::Pending | Response::BlocksAcked { .. } => {}
                 Response::Acknowledge(ack) => transport.send(ack.as_bytes())?,
+                Response::Notification(n) => notify(on_notification, n),
+                Response::Stale => {
+                    stale = stale.saturating_add(1);
+                    if stale > MAX_STALE {
+                        return Err(ClientError::Unexpected);
+                    }
+                }
                 Response::Exception(e) => return Err(ClientError::Exception(e)),
                 other => match step(session, other, &mut bufs.request, plain) {
                     Ok(Step::Done(r)) => return Ok(r),
@@ -749,19 +1217,41 @@ impl<T: Transport, P: CryptoProvider, const N: usize> Client<T, P, N> {
     }
 }
 
+fn notify(handler: &mut Option<OnNotification>, notification: Notification<'_>) {
+    if let Some(handler) = handler {
+        handler(notification);
+    }
+}
+
+/// True for everything a meter sends on its own initiative, whatever protects it.
+const fn is_push(tag: ApduTag) -> bool {
+    matches!(
+        tag,
+        ApduTag::DataNotification
+            | ApduTag::EventNotificationRequest
+            | ApduTag::GloEventNotification
+            | ApduTag::DedEventNotification
+            | ApduTag::InformationReportRequest
+            | ApduTag::GloInformationReport
+            | ApduTag::DedInformationReport
+    )
+}
+
 /// Send a request too large for the meter's PDU size as general block transfer, one block
 /// per acknowledgement. The last block's answer is the response, left for the caller.
 fn send_as_gbt<T: Transport, P: CryptoProvider, const N: usize>(
     session: &mut ClientSession<P, N>,
     transport: &mut T,
+    on_notification: &mut Option<OnNotification>,
     request: &[u8],
     server_max: usize,
     frame: &mut [u8],
-    response: &mut [u8],
 ) -> Result<(), ClientError> {
     let fragment = server_max.saturating_sub(GBT_HEADER_MAX);
     let mut sender = GbtSender::new(request, fragment, 1, false)?;
     let mut out = vec![0u8; fragment.saturating_add(GBT_HEADER_MAX)];
+    let mut plain = vec![0u8; frame.len()];
+    let mut stale = 0usize;
     loop {
         let Some((tag, rest)) = out.split_first_mut() else {
             return Err(ClientError::Protocol(Error::new(ErrorKind::BufferTooSmall { needed: 1 }, 0)));
@@ -771,14 +1261,21 @@ fn send_as_gbt<T: Transport, P: CryptoProvider, const N: usize>(
         };
         *tag = ApduTag::GeneralBlockTransfer.as_u8();
         transport.send(out.get(..=n).unwrap_or(&[]))?;
-        if usize::from(sender.block()) == usize::from(sender.blocks()) {
+        if sender.block() == sender.blocks() {
             return Ok(());
         }
-        let m = transport.recv(frame)?;
-        match session.handle_response(frame.get(..m).unwrap_or(&[]), response)? {
-            Response::BlocksAcked { acked, window } => sender.acknowledge_with_window(acked, window)?,
-            Response::Exception(e) => return Err(ClientError::Exception(e)),
-            _ => return Err(ClientError::Unexpected),
+        loop {
+            let m = transport.recv(frame)?;
+            match session.handle_response(frame.get(..m).unwrap_or(&[]), &mut plain)? {
+                Response::BlocksAcked { acked, window } => {
+                    sender.acknowledge_with_window(acked, window)?;
+                    break;
+                }
+                Response::Exception(e) => return Err(ClientError::Exception(e)),
+                Response::Notification(n) => notify(on_notification, n),
+                Response::Stale if stale < MAX_STALE => stale = stale.saturating_add(1),
+                _ => return Err(ClientError::Unexpected),
+            }
         }
     }
 }
@@ -792,14 +1289,15 @@ fn action_outcome<P: CryptoProvider, const N: usize>(
     plain: &[u8],
 ) -> Result<Step<Option<DataBuf>>, ClientError> {
     match response {
-        Response::Ok => Ok(Step::Done(None)),
-        Response::ActionResult { result: ActionResult::Success, value } if blocks.last == 0 => {
-            if value.is_some() {
+        Response::ActionResult { result: ActionResult::Success, value } if blocks.last == 0 => match value {
+            None => Ok(Step::Done(None)),
+            Some(Err(e)) => Err(ClientError::NoReturnValue(e)),
+            Some(Ok(v)) => {
                 // Tag, choice, invoke id, action result, presence and data-result choice.
                 blocks.check_size(plain.len().saturating_sub(6), true)?;
+                Ok(Step::Done(Some(DataBuf::from_data(&v)?)))
             }
-            Ok(Step::Done(value.map(|v| DataBuf::from_data(&v)).transpose()?))
-        }
+        },
         Response::ActionResult { result, .. } if !result.is_success() => {
             Err(ClientError::ActionFailed(result))
         }
@@ -851,8 +1349,57 @@ impl<W: Writer> Blocks<W> {
     }
 }
 
-fn encode(value: &Data<'_>) -> Result<Vec<u8>, ClientError> {
+fn encode(value: &impl Encode) -> Result<Vec<u8>, ClientError> {
     let mut out = Vec::new();
     value.encode(&mut out)?;
     Ok(out)
+}
+
+/// A refusal of one item is that item's result; anything else fails the call.
+fn refusable<R>(result: Result<R, ClientError>) -> Result<Result<R, DataAccessResult>, ClientError> {
+    match result {
+        Ok(v) => Ok(Ok(v)),
+        Err(ClientError::Refused(e)) => Ok(Err(e)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ask a meter which invocation counter it expects next, over an association of its own.
+///
+/// `transport` must be opened as the public client (SAP 0x10), and `counter` names the
+/// object that holds the counter for the client and key that will be used afterwards; the
+/// companion specification says which. The object is a data object (class 1). The link is
+/// closed afterwards.
+///
+/// Pass the result to `advance_counter_to` of the provider that holds the key, and only
+/// there: nothing in this association is authenticated, so the value may be too high, but
+/// the provider refuses one that would repeat a counter it has used.
+///
+/// ```no_run
+/// use dlms_cosem_kit::client::{ClientError, Transport, read_invocation_counter};
+/// use dlms_cosem_kit::obis::Obis;
+/// use dlms_cosem_kit::security::{CryptoProvider, KeyRing, RustCryptoProvider};
+///
+/// // `public` is a link opened from 0x10, `stored` the counter this client last used.
+/// fn provider(public: impl Transport, keys: KeyRing, stored: u32) -> Result<impl CryptoProvider, ClientError> {
+///     let next = read_invocation_counter(public, Obis::new(0, 0, 43, 1, 1, 255))?;
+///     let provider = RustCryptoProvider::os(keys, stored);
+///     provider.advance_counter_to(next)?;
+///     Ok(provider)
+/// }
+/// ```
+///
+/// # Errors
+/// As [`Client::connect`] and [`Client::get`]; [`ClientError::Unexpected`] when the object
+/// holds no counter, or the last one.
+#[cfg(feature = "suite0")]
+pub fn read_invocation_counter<T: Transport>(transport: T, counter: Obis) -> Result<u32, ClientError> {
+    let provider = crate::security::RustCryptoProvider::os(crate::security::KeyRing::default(), 0);
+    let mut meter: Client<_, _> = Client::connect(transport, ClientConfig::default(), provider)?;
+    let value = meter.get(AttributeDescriptor::new(1, counter, 2));
+    // Closing the link ends the association, and does not wait for a meter that knows no
+    // release. The value, or the reason there is none, matters more than how that went.
+    let _ = meter.disconnect();
+    let last = value?.as_u64().and_then(|v| u32::try_from(v).ok());
+    last.and_then(|v| v.checked_add(1)).ok_or(ClientError::Unexpected)
 }

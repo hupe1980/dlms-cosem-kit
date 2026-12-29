@@ -2,6 +2,8 @@
 
 use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, Writer};
 
+#[cfg(feature = "alloc")]
+use super::compact::Budget;
 use super::{CompactArray, Date, DateTime, Time};
 
 /// The deepest nesting a decoder will follow before refusing.
@@ -181,17 +183,12 @@ impl<'a> BitStr<'a> {
     /// the Blue Book numbers them, and the opposite of the usual little-endian habit.
     #[must_use]
     pub fn bit(&self, i: usize) -> bool {
-        if i >= self.bits {
-            return false;
-        }
-        self.bytes[i / 8] & (0x80 >> (i % 8)) != 0
+        i < self.bits && self.bytes.get(i / 8).is_some_and(|byte| byte & (0x80 >> (i % 8)) != 0)
     }
 
     /// The bits as a big-endian integer, most significant bit first.
     ///
-    /// The conformance block and the version-3 access-right masks are bit strings that
-    /// are used as integers; this is the conversion, and it saturates rather than
-    /// wrapping for a longer string than `u32` can hold.
+    /// Only the first 32 bits of a longer string count.
     #[must_use]
     pub fn to_u32(&self) -> u32 {
         let mut v = 0u32;
@@ -391,8 +388,6 @@ impl<'a> Data<'a> {
         let tag_byte = r.u8()?;
         let tag = DataTag::from_u8(tag_byte).ok_or_else(|| r.err_back(ErrorKind::InvalidTag(tag_byte), 1))?;
         Ok(match tag {
-            DataTag::NullData => Self::Null,
-            DataTag::DontCare => Self::DontCare,
             DataTag::Array | DataTag::Structure => {
                 let count = r.length()?;
                 let start = r.offset();
@@ -406,6 +401,17 @@ impl<'a> Data<'a> {
                 let seq = Seq { count, raw, base: start, depth: depth + 1 };
                 if tag == DataTag::Array { Self::Array(seq) } else { Self::Structure(seq) }
             }
+            DataTag::CompactArray => Self::CompactArray(CompactArray::decode_body(r, depth + 1)?),
+            scalar => Self::decode_scalar(r, scalar)?,
+        })
+    }
+
+    /// Decode the body of a value that is no array, structure or compact array, its tag
+    /// already read.
+    pub(crate) fn decode_scalar(r: &mut Reader<'a>, tag: DataTag) -> Result<Self> {
+        Ok(match tag {
+            DataTag::NullData => Self::Null,
+            DataTag::DontCare => Self::DontCare,
             DataTag::Boolean => Self::Boolean(r.u8()? != 0),
             DataTag::BitString => {
                 let bits = r.length()?;
@@ -422,7 +428,6 @@ impl<'a> Data<'a> {
             DataTag::Long => Self::Long(r.i16()?),
             DataTag::Unsigned => Self::Unsigned(r.u8()?),
             DataTag::LongUnsigned => Self::LongUnsigned(r.u16()?),
-            DataTag::CompactArray => Self::CompactArray(CompactArray::decode_body(r, depth + 1)?),
             DataTag::Long64 => Self::Long64(r.i64()?),
             DataTag::Long64Unsigned => Self::Long64Unsigned(r.u64()?),
             DataTag::Enum => Self::Enum(r.u8()?),
@@ -437,6 +442,9 @@ impl<'a> Data<'a> {
             DataTag::DeltaUnsigned => Self::DeltaUnsigned(r.u8()?),
             DataTag::DeltaLongUnsigned => Self::DeltaLongUnsigned(r.u16()?),
             DataTag::DeltaDoubleLongUnsigned => Self::DeltaDoubleLongUnsigned(r.u32()?),
+            DataTag::Array | DataTag::Structure | DataTag::CompactArray => {
+                return Err(r.err(ErrorKind::InvalidTag(tag.as_u8())));
+            }
         })
     }
 
@@ -473,9 +481,8 @@ impl<'a> Data<'a> {
 
     /// The value as an integer, for any of the signed or unsigned integer tags.
     ///
-    /// Returns `None` for a value that is not an integer, and for a `u64` that does not
-    /// fit in an `i128`'s positive range — which cannot happen, and is written as a
-    /// conversion rather than a cast so that it stays impossible.
+    /// `None` for a value that is not an integer, and for a `long64-unsigned` above
+    /// `i64::MAX`: use [`Data::as_u64`] for that.
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         Some(match *self {
@@ -544,6 +551,17 @@ impl<'a> Data<'a> {
     #[must_use]
     pub fn as_str(&self) -> Option<&'a str> {
         core::str::from_utf8(self.as_bytes()?).ok()
+    }
+
+    /// The date-time, in either of the ways meters send one: tagged as `date-time`, or as
+    /// an octet string of twelve bytes.
+    #[must_use]
+    pub fn as_datetime(&self) -> Option<DateTime> {
+        match *self {
+            Self::DateTime(d) => Some(d),
+            Self::OctetString(b) => Some(DateTime::from_bytes(b.try_into().ok()?)),
+            _ => None,
+        }
     }
 
     /// The elements of an array or structure.
@@ -637,16 +655,6 @@ impl<'a> Decode<'a> for Data<'a> {
     }
 }
 
-impl<'a> Data<'a> {
-    /// Decode a value that borrows `bytes`, requiring all of them to be used.
-    ///
-    /// The same as [`Decode::from_bytes`], named so it can be called where the lifetime
-    /// of the buffer, rather than of a reader, is what matters.
-    pub fn from_bytes_in(bytes: &'a [u8]) -> Result<Self> {
-        <Self as Decode<'a>>::from_bytes(bytes)
-    }
-}
-
 /// An owned `Data` tree.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq)]
@@ -691,31 +699,59 @@ pub enum DataBuf {
 
 #[cfg(feature = "alloc")]
 impl DataBuf {
-    /// The value as a signed integer, for any integer type that fits — including the
-    /// delta types and an enum's code.
-    #[must_use]
-    pub fn as_i64(&self) -> Option<i64> {
-        Some(match *self {
-            Self::Integer(v) | Self::DeltaInteger(v) => i64::from(v),
-            Self::Long(v) | Self::DeltaLong(v) => i64::from(v),
-            Self::DoubleLong(v) | Self::DeltaDoubleLong(v) => i64::from(v),
-            Self::Long64(v) => v,
-            Self::Unsigned(v) | Self::Enum(v) | Self::DeltaUnsigned(v) => i64::from(v),
-            Self::LongUnsigned(v) | Self::DeltaLongUnsigned(v) => i64::from(v),
-            Self::DoubleLongUnsigned(v) | Self::DeltaDoubleLongUnsigned(v) => i64::from(v),
-            Self::Long64Unsigned(v) => i64::try_from(v).ok()?,
-            _ => return None,
+    /// This value borrowed, when it is no array or structure.
+    ///
+    /// `None` also for a bit string whose byte count does not match its bit count.
+    fn scalar(&self) -> Option<Data<'_>> {
+        Some(match self {
+            Self::Array(_) | Self::Structure(_) => return None,
+            Self::BitString { bits, bytes } => Data::BitString(BitStr::new(*bits, bytes).ok()?),
+            Self::OctetString(b) => Data::OctetString(b),
+            Self::VisibleString(b) => Data::VisibleString(b),
+            Self::Utf8String(b) => Data::Utf8String(b),
+            Self::Null => Data::Null,
+            Self::DontCare => Data::DontCare,
+            Self::Boolean(v) => Data::Boolean(*v),
+            Self::DoubleLong(v) => Data::DoubleLong(*v),
+            Self::DoubleLongUnsigned(v) => Data::DoubleLongUnsigned(*v),
+            Self::Bcd(v) => Data::Bcd(*v),
+            Self::Integer(v) => Data::Integer(*v),
+            Self::Long(v) => Data::Long(*v),
+            Self::Unsigned(v) => Data::Unsigned(*v),
+            Self::LongUnsigned(v) => Data::LongUnsigned(*v),
+            Self::Long64(v) => Data::Long64(*v),
+            Self::Long64Unsigned(v) => Data::Long64Unsigned(*v),
+            Self::Enum(v) => Data::Enum(*v),
+            Self::Float32(v) => Data::Float32(*v),
+            Self::Float64(v) => Data::Float64(*v),
+            Self::DateTime(v) => Data::DateTime(*v),
+            Self::Date(v) => Data::Date(*v),
+            Self::Time(v) => Data::Time(*v),
+            Self::DeltaInteger(v) => Data::DeltaInteger(*v),
+            Self::DeltaLong(v) => Data::DeltaLong(*v),
+            Self::DeltaDoubleLong(v) => Data::DeltaDoubleLong(*v),
+            Self::DeltaUnsigned(v) => Data::DeltaUnsigned(*v),
+            Self::DeltaLongUnsigned(v) => Data::DeltaLongUnsigned(*v),
+            Self::DeltaDoubleLongUnsigned(v) => Data::DeltaDoubleLongUnsigned(*v),
         })
     }
 
-    /// The value as an unsigned integer, for any integer type that holds a non-negative
-    /// value.
+    /// As [`Data::as_i64`].
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        self.scalar()?.as_i64()
+    }
+
+    /// As [`Data::as_u64`].
     #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
-        match *self {
-            Self::Long64Unsigned(v) => Some(v),
-            _ => self.as_i64().and_then(|v| u64::try_from(v).ok()),
-        }
+        self.scalar()?.as_u64()
+    }
+
+    /// As [`Data::as_bcd`].
+    #[must_use]
+    pub fn as_bcd(&self) -> Option<u8> {
+        self.scalar()?.as_bcd()
     }
 
     /// The value as a boolean.
@@ -727,19 +763,19 @@ impl DataBuf {
     /// The bytes of an octet, visible or UTF-8 string.
     #[must_use]
     pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::OctetString(b) | Self::VisibleString(b) | Self::Utf8String(b) => Some(b),
-            _ => None,
-        }
+        self.scalar()?.as_bytes()
     }
 
-    /// A visible or UTF-8 string, when it is valid UTF-8.
+    /// The text of any string type, an octet string included, when it is valid UTF-8.
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::VisibleString(b) | Self::Utf8String(b) => core::str::from_utf8(b).ok(),
-            _ => None,
-        }
+        self.scalar()?.as_str()
+    }
+
+    /// As [`Data::as_datetime`].
+    #[must_use]
+    pub fn as_datetime(&self) -> Option<DateTime> {
+        self.scalar()?.as_datetime()
     }
 
     /// The elements of an array.
@@ -754,12 +790,6 @@ impl DataBuf {
         if let Self::Structure(v) = self { Some(v) } else { None }
     }
 
-    /// The date-time, when it is one.
-    #[must_use]
-    pub const fn as_datetime(&self) -> Option<DateTime> {
-        if let Self::DateTime(d) = *self { Some(d) } else { None }
-    }
-
     /// An OBIS code carried as a six-byte octet string, as logical names are.
     #[must_use]
     pub fn as_obis(&self) -> Option<crate::obis::Obis> {
@@ -771,17 +801,35 @@ impl DataBuf {
     ///
     /// A compact array is expanded into an array of its rows, because the compact
     /// encoding is a transfer syntax rather than a distinct type.
+    ///
+    /// # Errors
+    /// [`ErrorKind::WorkExceeded`] when compact arrays inside `d` would expand to far more
+    /// values than `d` has bytes.
     pub fn from_data(d: &Data<'_>) -> Result<Self> {
-        use alloc::vec::Vec;
+        Self::within(d, &mut Budget::new(d.encoded_len()))
+    }
+
+    /// One budget covers the whole value, however many compact arrays are in it.
+    fn within(d: &Data<'_>, budget: &mut Budget) -> Result<Self> {
+        let offset = match d {
+            Data::Array(s) | Data::Structure(s) => s.base,
+            _ => 0,
+        };
+        budget.spend(1, offset)?;
+        let mut elements = |s: Seq<'_>| s.iter().map(|e| Self::within(&e?, budget)).collect::<Result<_>>();
         Ok(match *d {
-            Data::Null => Self::Null,
+            Data::Array(s) => Self::Array(elements(s)?),
+            Data::Structure(s) => Self::Structure(elements(s)?),
+            Data::CompactArray(c) => Self::Array(c.rows_within(budget)?),
+            _ => Self::from_scalar(d),
+        })
+    }
+
+    /// Copy a value that is no array, structure or compact array. Those become null.
+    pub(super) fn from_scalar(d: &Data<'_>) -> Self {
+        match *d {
+            Data::Array(_) | Data::Structure(_) | Data::CompactArray(_) | Data::Null => Self::Null,
             Data::DontCare => Self::DontCare,
-            Data::Array(s) => {
-                Self::Array(s.iter().map(|e| Self::from_data(&e?)).collect::<Result<Vec<_>>>()?)
-            }
-            Data::Structure(s) => {
-                Self::Structure(s.iter().map(|e| Self::from_data(&e?)).collect::<Result<Vec<_>>>()?)
-            }
             Data::Boolean(v) => Self::Boolean(v),
             Data::BitString(b) => Self::BitString { bits: b.len(), bytes: b.as_bytes().to_vec() },
             Data::DoubleLong(v) => Self::DoubleLong(v),
@@ -794,7 +842,6 @@ impl DataBuf {
             Data::Long(v) => Self::Long(v),
             Data::Unsigned(v) => Self::Unsigned(v),
             Data::LongUnsigned(v) => Self::LongUnsigned(v),
-            Data::CompactArray(c) => Self::Array(c.to_rows()?),
             Data::Long64(v) => Self::Long64(v),
             Data::Long64Unsigned(v) => Self::Long64Unsigned(v),
             Data::Enum(v) => Self::Enum(v),
@@ -809,7 +856,7 @@ impl DataBuf {
             Data::DeltaUnsigned(v) => Self::DeltaUnsigned(v),
             Data::DeltaLongUnsigned(v) => Self::DeltaLongUnsigned(v),
             Data::DeltaDoubleLongUnsigned(v) => Self::DeltaDoubleLongUnsigned(v),
-        })
+        }
     }
 
     /// Decode an owned value from bytes.
@@ -872,7 +919,10 @@ impl core::fmt::Display for DataBuf {
             Self::DateTime(d) => write!(f, "{d}"),
             Self::Date(d) => write!(f, "{d}"),
             Self::Time(t) => write!(f, "{t}"),
-            Self::Bcd(v) => write!(f, "{v}"),
+            Self::Bcd(v) => match self.as_bcd() {
+                Some(n) => write!(f, "{n}"),
+                None => write!(f, "{v:#04x}"),
+            },
             other => match other.as_i64() {
                 Some(v) => write!(f, "{v}"),
                 None => write!(f, "{}", other.as_u64().unwrap_or_default()),
@@ -884,70 +934,18 @@ impl core::fmt::Display for DataBuf {
 #[cfg(feature = "alloc")]
 impl Encode for DataBuf {
     fn encode(&self, w: &mut dyn Writer) -> Result<()> {
-        let tag = match self {
-            Self::Null => 0,
-            Self::Array(_) => 1,
-            Self::Structure(_) => 2,
-            Self::Boolean(_) => 3,
-            Self::BitString { .. } => 4,
-            Self::DoubleLong(_) => 5,
-            Self::DoubleLongUnsigned(_) => 6,
-            Self::OctetString(_) => 9,
-            Self::VisibleString(_) => 10,
-            Self::Utf8String(_) => 12,
-            Self::Bcd(_) => 13,
-            Self::Integer(_) => 15,
-            Self::Long(_) => 16,
-            Self::Unsigned(_) => 17,
-            Self::LongUnsigned(_) => 18,
-            Self::Long64(_) => 20,
-            Self::Long64Unsigned(_) => 21,
-            Self::Enum(_) => 22,
-            Self::Float32(_) => 23,
-            Self::Float64(_) => 24,
-            Self::DateTime(_) => 25,
-            Self::Date(_) => 26,
-            Self::Time(_) => 27,
-            Self::DeltaInteger(_) => 28,
-            Self::DeltaLong(_) => 29,
-            Self::DeltaDoubleLong(_) => 30,
-            Self::DeltaUnsigned(_) => 31,
-            Self::DeltaLongUnsigned(_) => 32,
-            Self::DeltaDoubleLongUnsigned(_) => 33,
-            Self::DontCare => 255,
+        let (tag, elements) = match self {
+            Self::Array(v) => (DataTag::Array, v),
+            Self::Structure(v) => (DataTag::Structure, v),
+            _ => {
+                // Only a bit string whose bytes do not match its bit count has no borrowed form.
+                let invalid = || Error::new(ErrorKind::InvalidLength, w.written());
+                return self.scalar().ok_or_else(invalid)?.encode(w);
+            }
         };
-        w.write_u8(tag)?;
-        match self {
-            Self::Null | Self::DontCare => Ok(()),
-            Self::Array(v) | Self::Structure(v) => {
-                w.write_length(v.len())?;
-                for e in v {
-                    e.encode(w)?;
-                }
-                Ok(())
-            }
-            Self::Boolean(v) => w.write_u8(u8::from(*v)),
-            Self::BitString { bits, bytes } => {
-                w.write_length(*bits)?;
-                w.write_bytes(bytes)
-            }
-            Self::DoubleLong(v) => w.write_u32(*v as u32),
-            Self::DoubleLongUnsigned(v) => w.write_u32(*v),
-            Self::OctetString(b) | Self::VisibleString(b) | Self::Utf8String(b) => w.write_length_prefixed(b),
-            Self::Bcd(v) | Self::Integer(v) | Self::DeltaInteger(v) => w.write_u8(*v as u8),
-            Self::Long(v) | Self::DeltaLong(v) => w.write_u16(*v as u16),
-            Self::Unsigned(v) | Self::Enum(v) | Self::DeltaUnsigned(v) => w.write_u8(*v),
-            Self::LongUnsigned(v) | Self::DeltaLongUnsigned(v) => w.write_u16(*v),
-            Self::Long64(v) => w.write_u64(*v as u64),
-            Self::Long64Unsigned(v) => w.write_u64(*v),
-            Self::Float32(v) => w.write_u32(v.to_bits()),
-            Self::Float64(v) => w.write_u64(v.to_bits()),
-            Self::DateTime(v) => w.write_bytes(&v.to_bytes()),
-            Self::Date(v) => w.write_bytes(&v.to_bytes()),
-            Self::Time(v) => w.write_bytes(&v.to_bytes()),
-            Self::DeltaDoubleLong(v) => w.write_u32(*v as u32),
-            Self::DeltaDoubleLongUnsigned(v) => w.write_u32(*v),
-        }
+        w.write_u8(tag.as_u8())?;
+        w.write_length(elements.len())?;
+        elements.iter().try_for_each(|e| e.encode(w))
     }
 }
 
@@ -1004,5 +1002,58 @@ mod tests {
         assert!(b.bit(2));
         assert!(!b.bit(3), "past the end is false, not a panic");
         assert_eq!(b.to_u32(), 0b101);
+    }
+
+    #[test]
+    fn a_date_time_is_read_in_both_shapes() {
+        let raw = [0x07, 0xE9, 1, 15, 3, 12, 0, 0, 0, 0xFF, 0xC4, 0];
+        let expected = DateTime::from_civil(2025, 1, 15, 12, 0, 0, 60);
+        assert_eq!(Data::DateTime(DateTime::from_bytes(raw)).as_datetime(), expected);
+        assert_eq!(Data::OctetString(&raw).as_datetime(), expected);
+        assert_eq!(Data::OctetString(&raw[..11]).as_datetime(), None);
+        #[cfg(feature = "alloc")]
+        assert_eq!(DataBuf::OctetString(raw.to_vec()).as_datetime(), expected);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn an_owned_bcd_prints_the_number_it_holds() {
+        use alloc::string::ToString;
+        assert_eq!(DataBuf::Bcd(0x25).to_string(), "25");
+        assert_eq!(DataBuf::Bcd(0x99u8 as i8).to_string(), "99");
+        assert_eq!(DataBuf::Bcd(0x1A).to_string(), "0x1a");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn a_bit_string_with_the_wrong_byte_count_is_not_encoded() {
+        let mut out = alloc::vec::Vec::new();
+        let short = DataBuf::BitString { bits: 9, bytes: alloc::vec![0xFF] };
+        assert_eq!(short.encode(&mut out).unwrap_err().kind, ErrorKind::InvalidLength);
+        assert_eq!(out, []);
+        DataBuf::BitString { bits: 9, bytes: alloc::vec![0xFF, 0x80] }.encode(&mut out).unwrap();
+        assert_eq!(out, [0x04, 0x09, 0xFF, 0x80]);
+    }
+
+    /// Eight compact arrays, each of which expands to a million nulls on its own.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn many_small_compact_arrays_share_one_budget() {
+        let one = [19, 2, 2, 1, 0xFF, 0xFF, 1, 0, 15, 0, 17, 1, 1];
+        let mut bytes = alloc::vec![1, 8];
+        for _ in 0..8 {
+            bytes.extend(one);
+        }
+        assert_eq!(bytes.len(), 106);
+        assert_eq!(DataBuf::parse(&bytes).unwrap_err().kind, ErrorKind::WorkExceeded);
+
+        // Each of these passes alone. A budget for each would let the sum grow without end.
+        let one = [19, 2, 2, 1, 0, 200, 0, 17, 1, 1];
+        assert!(DataBuf::parse(&one).is_ok());
+        let mut bytes = alloc::vec![1, 100];
+        for _ in 0..100 {
+            bytes.extend(one);
+        }
+        assert_eq!(DataBuf::parse(&bytes).unwrap_err().kind, ErrorKind::WorkExceeded);
     }
 }

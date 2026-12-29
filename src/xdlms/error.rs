@@ -1,6 +1,6 @@
 //! The two ways a server refuses an APDU outright.
 
-use crate::codec::{Decode, Encode, Reader, Result, Writer};
+use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, Writer};
 
 /// Why the APDU was not acceptable at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +93,9 @@ pub struct ExceptionResponse {
     pub state_error: StateError,
     /// What was wrong.
     pub service_error: ServiceError,
-    /// For [`ServiceError::InvocationCounterError`], the counter value the server
-    /// expects next.
+    /// The counter value the server expects next. Only a
+    /// [`ServiceError::InvocationCounterError`] can carry one; encoding it with any other
+    /// error fails.
     ///
     /// A client may use it to resynchronise **deliberately**; doing so automatically
     /// would let anyone who can spoof one exception response replay an old frame.
@@ -103,6 +104,12 @@ pub struct ExceptionResponse {
 
 impl Encode for ExceptionResponse {
     fn encode(&self, w: &mut dyn Writer) -> Result<()> {
+        // A decoder reads the counter only behind this error code.
+        if self.expected_invocation_counter.is_some()
+            && self.service_error != ServiceError::InvocationCounterError
+        {
+            return Err(Error::new(ErrorKind::InvalidValue, w.written()));
+        }
         w.write_u8(self.state_error.as_u8())?;
         w.write_u8(self.service_error.as_u8())?;
         if let Some(ic) = self.expected_invocation_counter {
@@ -152,5 +159,29 @@ impl Encode for ConfirmedServiceError {
 impl<'a> Decode<'a> for ConfirmedServiceError {
     fn decode(r: &mut Reader<'a>) -> Result<Self> {
         Ok(Self { service: r.u8()?, error_class: r.u8()?, error_code: r.u8()? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::SliceWriter;
+
+    #[test]
+    fn only_a_counter_error_carries_a_counter() {
+        let mut buf = [0u8; 8];
+        let mut e = ExceptionResponse {
+            state_error: StateError::ServiceNotAllowed,
+            service_error: ServiceError::InvocationCounterError,
+            expected_invocation_counter: Some(0x0102_0304),
+        };
+        let mut w = SliceWriter::new(&mut buf);
+        e.encode(&mut w).unwrap();
+        assert_eq!(w.as_slice(), [1, 6, 1, 2, 3, 4]);
+
+        e.service_error = ServiceError::PduTooLong;
+        let mut w = SliceWriter::new(&mut buf);
+        assert_eq!(e.encode(&mut w).unwrap_err().kind, ErrorKind::InvalidValue);
+        assert_eq!(w.written(), 0);
     }
 }

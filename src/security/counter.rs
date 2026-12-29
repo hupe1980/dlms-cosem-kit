@@ -1,68 +1,106 @@
 //! Invocation counters and replay rejection.
 //!
-//! The counter is the second half of every nonce. Reusing one with the same key repeats
-//! a GCM nonce, and repeating a GCM nonce does not merely leak a plaintext — it leaks
-//! the authentication subkey, after which anyone can forge messages. So the rules here
-//! are strict on purpose:
-//!
-//! * a sender never reuses a value, and refuses to encrypt rather than wrapping;
-//! * a receiver accepts each value **at most once**;
-//! * a receiver that tolerates reordering still accepts each value at most once.
-//!
-//! That last rule is the one that is easy to get wrong. A receiver that remembers only
-//! the highest counter it has seen and then accepts anything within `n` of it has not
-//! built a replay window — it has built a hole `n` wide that the same frame can be
-//! replayed through as often as an attacker likes. A real window remembers *which* of
-//! the recent values have arrived, which is what [`ReplayWindow`] does.
+//! The counter is the second half of every nonce. A repeated GCM nonce leaks the
+//! authentication subkey, after which anyone can forge messages. So a sender never reuses
+//! a value and fails rather than wraps, and a receiver accepts each value at most once,
+//! whatever reordering it tolerates.
 
 use crate::codec::{Error, ErrorKind, Result};
 
-/// A sending counter.
+/// A sending counter that hands out each value once: the counter half of a
+/// [`CryptoProvider`](super::CryptoProvider).
 ///
-/// The value is *the last one used*, so the first call to [`InvocationCounter::next`]
-/// after `new(v)` yields `v + 1`.
+/// It lives in memory only. The last value must outlive the process: a counter that starts
+/// again from zero under the same key repeats every nonce. A device that cannot persist on
+/// every message stores `last + 1000`, uses the values up to it, then stores again.
 ///
-/// # Surviving a restart
-///
-/// A counter that restarts from zero against a key that has not changed reuses every
-/// nonce it used before. Nothing in this crate can detect that, because the peer has no
-/// way to tell a restarted meter from a replayed one — it will simply reject the
-/// traffic, and the key is burnt either way. The value must therefore outlive the
-/// process: read [`InvocationCounter::get`] and persist it, and hand the stored value
-/// back through the session or server configuration on the way up.
-///
-/// A device that cannot persist on every message should persist in blocks — store
-/// `n + 1000`, use up to that, store again — so a crash costs a thousand unused values
-/// rather than a reused one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct InvocationCounter(u32);
+/// Shared between threads where the target has 32-bit atomics, `!Sync` elsewhere.
+#[derive(Debug)]
+pub struct InvocationCounter(Cell);
+
+#[cfg(target_has_atomic = "32")]
+#[derive(Debug)]
+struct Cell(core::sync::atomic::AtomicU32);
+
+#[cfg(target_has_atomic = "32")]
+impl Cell {
+    const fn new(v: u32) -> Self {
+        Self(core::sync::atomic::AtomicU32::new(v))
+    }
+
+    fn get(&self) -> u32 {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Replace the value with `f` of it, or leave it when `f` says `None`. Returns the old
+    /// value.
+    fn update(&self, mut f: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut old = self.get();
+        loop {
+            match self.0.compare_exchange_weak(old, f(old)?, Relaxed, Relaxed) {
+                Ok(_) => return Some(old),
+                Err(now) => old = now,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_has_atomic = "32"))]
+#[derive(Debug)]
+struct Cell(core::cell::Cell<u32>);
+
+#[cfg(not(target_has_atomic = "32"))]
+impl Cell {
+    const fn new(v: u32) -> Self {
+        Self(core::cell::Cell::new(v))
+    }
+
+    fn get(&self) -> u32 {
+        self.0.get()
+    }
+
+    fn update(&self, mut f: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+        let old = self.0.get();
+        self.0.set(f(old)?);
+        Some(old)
+    }
+}
 
 impl InvocationCounter {
-    /// A counter whose last used value was `v`. The next value sent will be `v + 1`.
+    /// A counter whose last used value was `last`. The next value is `last + 1`.
     #[must_use]
-    pub const fn new(v: u32) -> Self {
-        Self(v)
+    pub const fn new(last: u32) -> Self {
+        Self(Cell::new(last))
     }
 
     /// The last value used. This is the value to persist.
     #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
+    pub fn last(&self) -> u32 {
+        self.0.get()
     }
 
     /// Take the next value.
     ///
     /// # Errors
-    /// [`ErrorKind::Unsupported`] when the counter has reached `u32::MAX`. There is no
-    /// safe next value: the association must be re-keyed.
-    #[allow(
-        clippy::should_implement_trait,
-        reason = "a counter is not an iterator; `next` is the domain's word"
-    )]
-    pub fn next(&mut self) -> Result<u32> {
-        let next = self.0.checked_add(1).ok_or(Error::new(ErrorKind::Unsupported, 0))?;
-        self.0 = next;
-        Ok(next)
+    /// [`ErrorKind::Unsupported`] after `u32::MAX`. The keys must then be changed.
+    pub fn take(&self) -> Result<u32> {
+        self.0
+            .update(|v| v.checked_add(1))
+            .and_then(|old| old.checked_add(1))
+            .ok_or_else(|| Error::new(ErrorKind::Unsupported, 0))
+    }
+
+    /// Move forward, so that the next value is `next`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidValue`] when `next` has already been used.
+    pub fn advance_to(&self, next: u32) -> Result<()> {
+        let last = next.saturating_sub(1);
+        self.0
+            .update(|v| (last >= v).then_some(last))
+            .map(|_| ())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))
     }
 }
 
@@ -232,17 +270,30 @@ mod tests {
 
     #[test]
     fn the_first_value_sent_is_one_past_the_stored_one() {
-        let mut c = InvocationCounter::new(0);
-        assert_eq!(c.next().unwrap(), 1);
-        assert_eq!(c.next().unwrap(), 2);
-        assert_eq!(c.get(), 2);
+        let c = InvocationCounter::new(0);
+        assert_eq!(c.take().unwrap(), 1);
+        assert_eq!(c.take().unwrap(), 2);
+        assert_eq!(c.last(), 2);
     }
 
     #[test]
     fn exhaustion_refuses_rather_than_wrapping() {
-        let mut c = InvocationCounter::new(u32::MAX);
-        assert_eq!(c.next().unwrap_err().kind, ErrorKind::Unsupported);
-        assert_eq!(c.get(), u32::MAX, "and does not move");
+        let c = InvocationCounter::new(u32::MAX - 1);
+        assert_eq!(c.take().unwrap(), u32::MAX);
+        assert_eq!(c.take().unwrap_err().kind, ErrorKind::Unsupported);
+        assert_eq!(c.last(), u32::MAX, "and does not move");
+    }
+
+    #[test]
+    fn a_counter_moves_forward_and_never_back() {
+        let c = InvocationCounter::new(10);
+        assert_eq!(c.advance_to(10).unwrap_err().kind, ErrorKind::InvalidValue, "10 has been used");
+        assert!(c.advance_to(11).is_ok(), "11 is the next value anyway");
+        assert_eq!(c.take().unwrap(), 11);
+        c.advance_to(500).unwrap();
+        assert_eq!(c.take().unwrap(), 500);
+        assert!(c.advance_to(0).is_err());
+        assert_eq!(c.last(), 500);
     }
 
     #[test]
@@ -256,7 +307,7 @@ mod tests {
         assert_eq!(w.highest(), Some(7));
     }
 
-    /// The property the old "accept anything within n" check did not have.
+    /// A window tolerates reordering, never repetition.
     #[test]
     fn a_widened_window_still_accepts_each_value_exactly_once() {
         let mut w = ReplayWindow::new(16);

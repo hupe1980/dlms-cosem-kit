@@ -18,10 +18,11 @@ pub mod sn;
 pub use access::{
     AssociationVersion, AttributeAccess, AttributeRight, MethodAccess, MethodRight, ObjectListEntry,
 };
-pub use class::{
-    AttrType, AttributeInfo, ClassDescriptor, DefaultAccess, InterfaceClass, MethodInfo, ObjectRef,
+pub use class::{AttrType, AttributeInfo, ClassDescriptor, DefaultAccess, InterfaceClass, MethodInfo};
+pub use profile::{
+    CaptureObject, Columns, DEFAULT_COLUMNS, EntryDescriptor, ProfileBuffer, ProfileRow, RangeDescriptor,
+    Rows,
 };
-pub use profile::{CaptureObject, EntryDescriptor, MAX_COLUMNS, ProfileBuffer, RangeDescriptor};
 pub use registry::{
     CLASS_COUNT, DETAILED_CLASS_COUNT, NAMED_CLASS_COUNT, attribute_name, class_name, describe, method_name,
 };

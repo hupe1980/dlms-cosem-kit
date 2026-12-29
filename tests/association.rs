@@ -16,12 +16,13 @@ use dlms_cosem_kit::codec::{Decode, ErrorKind};
 use dlms_cosem_kit::codec::{Encode, Writer};
 use dlms_cosem_kit::obis::Obis;
 use dlms_cosem_kit::security::{
-    FixedRandom, Key, KeyRing, RustCryptoProvider, Secret, SecurityPolicy, SecuritySuite, SystemTitle,
+    Authentication, CryptoProvider, FixedRandom, KeyRing, RustCryptoProvider, Secret, SecurityPolicy,
+    SecuritySuite, SystemTitle,
 };
 use dlms_cosem_kit::server::{Server, ServerConfig, ServerState};
 use dlms_cosem_kit::xdlms::{
     AccessResponseSpecification, AttributeDescriptor, AttributeDescriptorWithSelection, DataAccessResult,
-    GetDataResult, MethodDescriptor,
+    GetDataResult, MethodDescriptor, ServiceError,
 };
 use support::{BREAKER, BROKEN, CLOCK, ENERGY, IMAGE, LOAD_PROFILE, PROFILE_ROWS, SECRET_LOG, TestMeter};
 
@@ -29,8 +30,6 @@ const GUEK: [u8; 16] =
     [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F];
 const GAK: [u8; 16] =
     [0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF];
-const DEDICATED: [u8; 16] =
-    [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF];
 /// Suite 2 is AES-GCM-256, so its keys are twice as long. A ring that could only hold
 /// 128-bit keys made the suite unreachable however completely the provider implemented it.
 const GUEK_256: [u8; 32] = [0x5A; 32];
@@ -48,14 +47,16 @@ type BigMeter = Server<TestMeter, RustCryptoProvider<FixedRandom>, 4096>;
 /// A pair with no protection and no authentication — the public client.
 fn plain_pair() -> (Client, Meter) {
     let client = ClientSession::new(
-        ClientConfig { client_sap: 0x10, ..Default::default() },
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-    );
+        ClientConfig { ..Default::default() },
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig::default(),
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -63,22 +64,21 @@ fn plain_pair() -> (Client, Meter) {
 fn lls_pair(client_password: &[u8], server_password: &[u8]) -> (Client, Meter) {
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x20,
-            mechanism: AuthMechanism::Low,
-            password: Some(Secret::new(client_password).unwrap()),
+            authentication: Authentication::Low(Secret::new(client_password).unwrap()),
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig {
-            mechanism: AuthMechanism::Low,
-            password: Some(Secret::new(server_password).unwrap()),
+            authentication: Authentication::Low(Secret::new(server_password).unwrap()),
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -87,24 +87,25 @@ fn ciphered_pair() -> (Client, Meter) {
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0);
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30,
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig {
             system_title: Some(SERVER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -113,24 +114,25 @@ fn ciphered_pair_titled(title: SystemTitle) -> (Client, Meter) {
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0);
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30,
             system_title: Some(title),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig {
             system_title: Some(SERVER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -138,30 +140,29 @@ fn ciphered_pair_titled(title: SystemTitle) -> (Client, Meter) {
 /// the ciphered InitiateRequest and both ends switch to `ded-` tags afterwards.
 fn dedicated_pair() -> (Client, Meter) {
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0).with_dedicated(true);
-    let mut client_keys = KeyRing::new(GUEK, GAK);
-    client_keys.set_dedicated(Key::new(DEDICATED));
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30,
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(client_keys, FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     // The server configures nothing about the dedicated key: it learns it from the
     // client, which is the only way it can, and switches on its own.
     let server = Server::new(
         ServerConfig {
             system_title: Some(SERVER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0),
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -170,24 +171,25 @@ fn suite2_pair() -> (Client, Meter) {
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite2);
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30,
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::new_256(GUEK_256, GAK_256), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new_256(GUEK_256, GAK_256), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig {
             system_title: Some(SERVER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::new_256(GUEK_256, GAK_256), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::new_256(GUEK_256, GAK_256), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -200,14 +202,16 @@ const NO_GBT: dlms_cosem_kit::xdlms::Conformance = dlms_cosem_kit::xdlms::Confor
 /// load profile cannot.
 fn small_pdu_pair() -> (Client, BigMeter) {
     let client = ClientSession::new(
-        ClientConfig { client_sap: 0x10, max_pdu_size: 256, conformance: NO_GBT, ..Default::default() },
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-    );
+        ClientConfig { max_pdu_size: 256, conformance: NO_GBT, ..Default::default() },
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig { max_pdu_size: 256, ..Default::default() },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -217,28 +221,36 @@ fn small_pdu_ciphered_pair() -> (Client, BigMeter) {
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0);
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30,
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             max_pdu_size: 128,
             conformance: NO_GBT,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig {
             system_title: Some(SERVER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             max_pdu_size: 128,
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
+}
+
+/// The highest counter the server has accepted from the client.
+fn peer_counter<const N: usize>(
+    server: &Server<TestMeter, RustCryptoProvider<FixedRandom>, N>,
+) -> Option<u32> {
+    server.peers().find(|(title, _)| *title == CLIENT_TITLE).map(|(_, highest)| highest)
 }
 
 /// Run the whole handshake, however many passes it takes.
@@ -397,7 +409,7 @@ fn a_replayed_request_is_refused_by_the_server() {
             assert_eq!(e.service_error, dlms_cosem_kit::xdlms::ServiceError::InvocationCounterError);
             assert_eq!(
                 e.expected_invocation_counter,
-                server.peer_invocation_counter().map(|c| c + 1),
+                peer_counter(&server).map(|c| c + 1),
                 "and carries the counter the server will accept next"
             );
         }
@@ -440,7 +452,7 @@ fn a_downgraded_aare_is_refused() {
 
     // The server says yes — to a plain, unauthenticated association instead.
     let aare = Aare {
-        application_context: Some(ApplicationContext::LogicalName),
+        application_context: ApplicationContext::LogicalName,
         result: AssociationResult::Accepted,
         diagnostic: Diagnostic::User(UserDiagnostic::Null),
         responding_ap_title: Some(SERVER_TITLE.as_bytes()),
@@ -473,7 +485,7 @@ fn an_aare_that_drops_the_authentication_mechanism_is_refused() {
     client.associate_request(&mut c).unwrap();
 
     let aare = Aare {
-        application_context: Some(ApplicationContext::LogicalNameCiphered),
+        application_context: ApplicationContext::LogicalNameCiphered,
         result: AssociationResult::Accepted,
         diagnostic: Diagnostic::User(UserDiagnostic::Null),
         responding_ap_title: Some(SERVER_TITLE.as_bytes()),
@@ -520,22 +532,24 @@ fn high_level_security_refuses_a_peer_with_the_wrong_key() {
     let mut client: Client = ClientSession::new(
         ClientConfig {
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let mut server: Meter = Server::new(
         ServerConfig {
             system_title: Some(SERVER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, wrong_gak), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, wrong_gak), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
 
     let mut c = [0u8; 512];
     let mut s = [0u8; 512];
@@ -640,7 +654,7 @@ fn a_release_closes_both_ends() {
         Response::Released { reason: Some(dlms_cosem_kit::acse::ReleaseResponseReason::Normal) }
     );
     assert_eq!(client.state(), SessionState::Closed);
-    assert_eq!(server.state(), ServerState::Closed);
+    assert_eq!(server.state(), ServerState::Idle);
 }
 
 /// A client that demands ciphering, against a server that offers none.
@@ -648,13 +662,15 @@ fn ciphered_pair_with_plain_server() -> (Client, Meter) {
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0);
     let client: Client = ClientSession::new(
         ClientConfig { system_title: Some(CLIENT_TITLE), security: policy, ..Default::default() },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server: Meter = Server::new(
         ServerConfig { system_title: Some(SERVER_TITLE), ..Default::default() },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -708,9 +724,9 @@ fn resetting_a_server_forgets_the_association_but_not_the_counter() {
     let m = server.handle(&c[..n], &mut s).unwrap();
     client.handle_response(&s[..m], &mut plain).unwrap();
 
-    let counter_before = server.invocation_counter();
+    let counter_before = server.provider().last_counter();
     assert!(counter_before > 0);
-    let peer_counter_before = server.peer_invocation_counter().expect("the client has spent counters");
+    let peer_counter_before = peer_counter(&server).expect("the client has spent counters");
 
     server.reset();
 
@@ -721,12 +737,12 @@ fn resetting_a_server_forgets_the_association_but_not_the_counter() {
         "not a release"
     );
     assert_eq!(
-        server.invocation_counter(),
+        server.provider().last_counter(),
         counter_before,
         "the counter must never go backwards: the key has not changed"
     );
     assert_eq!(
-        server.peer_invocation_counter(),
+        peer_counter(&server),
         Some(peer_counter_before),
         "and neither does the peer's window: the same client reconnecting must not be \
          able to replay what it sent before the gap"
@@ -746,8 +762,8 @@ fn resetting_a_server_forgets_the_association_but_not_the_counter() {
     // starts from zero.
     let (mut second, _) = ciphered_pair_titled(SystemTitle::new(*b"CLI\0\0\0\0\x02"));
     assert_eq!(associate(&mut second, &mut server), AssociationStep::Established);
-    assert!(server.invocation_counter() > counter_before);
-    assert_eq!(server.replay_owner(), Some(SystemTitle::new(*b"CLI\0\0\0\0\x02")));
+    assert!(server.provider().last_counter() > counter_before);
+    assert_eq!(server.peers().count(), 2, "the first client is still remembered");
 }
 
 /// The window is the only thing standing between a recorded frame and a second
@@ -776,7 +792,7 @@ fn a_reconnecting_client_cannot_replay_what_it_sent_before_the_gap() {
     // persisted — which is what a client that does not want to burn its key must do.
     server.reset();
     let (mut again, _) = ciphered_pair();
-    again.set_invocation_counter(client.invocation_counter());
+    again.provider().advance_counter_to(client.invocation_counter() + 1).unwrap();
     assert_eq!(associate(&mut again, &mut server), AssociationStep::Established);
 
     // The recording goes back on the wire. It really was sent under the real key, so the
@@ -822,7 +838,7 @@ fn a_stale_counter_is_answered_with_the_value_to_move_to() {
 
     // Moving to it deliberately — never automatically — restores the association.
     let (mut recovered, _) = ciphered_pair();
-    recovered.set_invocation_counter(expected.saturating_sub(1));
+    recovered.provider().advance_counter_to(expected).unwrap();
     assert_eq!(associate(&mut recovered, &mut server), AssociationStep::Established);
 }
 
@@ -837,7 +853,7 @@ fn a_frame_claiming_the_broadcast_key_set_is_refused_on_a_unicast_association() 
     let mut c = [0u8; 512];
     let mut s = [0u8; 512];
 
-    let spent_before = server.peer_invocation_counter();
+    let spent_before = peer_counter(&server);
     let n = client.get_request(AttributeDescriptor::new(3, ENERGY, 2), None, &mut c).unwrap();
     // A `glo-get-request` is tag, length, security control, counter, payload. Flip the
     // broadcast bit in the control byte where it travels in the clear.
@@ -855,7 +871,7 @@ fn a_frame_claiming_the_broadcast_key_set_is_refused_on_a_unicast_association() 
         other => panic!("a key-set downgrade must be refused: {other:?}"),
     }
     assert_eq!(
-        server.peer_invocation_counter(),
+        peer_counter(&server),
         spent_before,
         "and the counter it carried is not spent, so the real request can still be sent"
     );
@@ -913,14 +929,10 @@ fn as_general_ciphering(
     w.written()
 }
 
-/// `general-ciphering` names both ends and carries its own key information. Its content
-/// is protected exactly as `general-glo-ciphering`'s is, so the identified-key form needs
-/// nothing this crate lacks — and it is the form a peer uses when it wants to name the
-/// recipient. Opening one is what lets this crate talk to a stack that prefers it.
+/// `general-ciphering` is refused by name at both ends, whatever its header says: nothing
+/// outside this crate has confirmed how it is protected.
 #[test]
-fn a_general_ciphering_frame_in_its_identified_key_form_is_opened() {
-    use dlms_cosem_kit::xdlms::KeyInfo;
-
+fn a_general_ciphering_frame_is_refused_by_name() {
     let (mut client, mut server) = ciphered_pair();
     associate(&mut client, &mut server);
     let mut c = [0u8; 512];
@@ -929,89 +941,16 @@ fn a_general_ciphering_frame_in_its_identified_key_form_is_opened() {
     let mut wrapped = [0u8; 512];
 
     let n = client.get_request(AttributeDescriptor::new(3, ENERGY, 2), None, &mut c).unwrap();
+    let k = as_general_ciphering(&c[..n], CLIENT_TITLE, SERVER_TITLE.as_bytes(), None, &mut wrapped);
+    let m = server.handle(&wrapped[..k], &mut s).unwrap();
+    match client.handle_response(&s[..m], &mut plain).unwrap() {
+        Response::Exception(e) => assert_eq!(e.service_error, ServiceError::DecipheringError),
+        other => panic!("{other:?}"),
+    }
+
     let m = server.handle(&c[..n], &mut s).unwrap();
-
-    // The same answer, re-headed as `general-ciphering` naming both ends.
-    let k = as_general_ciphering(
-        &s[..m],
-        SERVER_TITLE,
-        CLIENT_TITLE.as_bytes(),
-        Some(KeyInfo::Identified { key_id: 0 }),
-        &mut wrapped,
-    );
-    match client.handle_response(&wrapped[..k], &mut plain).unwrap() {
-        Response::Data(d) => assert_eq!(d.as_u64(), Some(12_345_678)),
-        other => panic!("the reading must come through: {other:?}"),
-    }
-}
-
-/// Every field of a `general-ciphering` header travels in the clear and outside the tag,
-/// so each is a hint — but the ones that decide *whether this end should open the frame
-/// at all* are still checked, and the one that decides *which key* is this end's.
-#[test]
-fn a_general_ciphering_frame_is_refused_when_its_header_says_it_is_not_ours() {
-    use dlms_cosem_kit::xdlms::KeyInfo;
-
-    let mut wrapped = [0u8; 512];
-    let mut plain = [0u8; 512];
-
-    // Each case gets its own pair, because a refused frame must not spend a counter that
-    // a later case then depends on.
-    /// One way a `general-ciphering` header can be somebody else's, and the refusal it
-    /// must produce.
-    struct Case<'a> {
-        what: &'a str,
-        originator: SystemTitle,
-        recipient: &'a [u8],
-        key_info: Option<KeyInfo<'a>>,
-        expected: ErrorKind,
-    }
-
-    let cases = [
-        Case {
-            what: "addressed to another client",
-            originator: SERVER_TITLE,
-            recipient: b"OTHER\0\0\0",
-            key_info: None,
-            expected: ErrorKind::UnexpectedMessage,
-        },
-        Case {
-            what: "claiming to come from another meter",
-            originator: SystemTitle::new(*b"XXX\0\0\0\0\x09"),
-            recipient: CLIENT_TITLE.as_bytes(),
-            key_info: None,
-            expected: ErrorKind::UnexpectedMessage,
-        },
-        Case {
-            what: "naming the broadcast key set",
-            originator: SERVER_TITLE,
-            recipient: CLIENT_TITLE.as_bytes(),
-            key_info: Some(KeyInfo::Identified { key_id: 1 }),
-            expected: ErrorKind::UnexpectedMessage,
-        },
-        Case {
-            what: "delivering a wrapped key",
-            originator: SERVER_TITLE,
-            recipient: CLIENT_TITLE.as_bytes(),
-            key_info: Some(KeyInfo::Wrapped { kek_id: 0, ciphered_key: &[0u8; 24] }),
-            expected: ErrorKind::Unsupported,
-        },
-    ];
-
-    for Case { what, originator, recipient, key_info, expected } in cases {
-        let (mut client, mut server) = ciphered_pair();
-        associate(&mut client, &mut server);
-        let mut c = [0u8; 512];
-        let mut s = [0u8; 512];
-        let n = client.get_request(AttributeDescriptor::new(3, ENERGY, 2), None, &mut c).unwrap();
-        let m = server.handle(&c[..n], &mut s).unwrap();
-        let k = as_general_ciphering(&s[..m], originator, recipient, key_info, &mut wrapped);
-        assert_eq!(
-            client.handle_response(&wrapped[..k], &mut plain).unwrap_err().kind,
-            expected,
-            "a frame {what} must be refused"
-        );
-    }
+    let k = as_general_ciphering(&s[..m], SERVER_TITLE, CLIENT_TITLE.as_bytes(), None, &mut wrapped);
+    assert_eq!(client.handle_response(&wrapped[..k], &mut plain).unwrap_err().kind, ErrorKind::Unsupported);
 }
 
 /// A dedicated association agreed to use the key it negotiated. A `glo-` tagged service
@@ -1041,94 +980,6 @@ fn a_dedicated_association_refuses_a_frame_on_the_global_key_set() {
             assert_eq!(e.service_error, dlms_cosem_kit::xdlms::ServiceError::DecipheringError);
         }
         other => panic!("a key-set mismatch must be refused: {other:?}"),
-    }
-}
-
-/// A provider that will not hold a dedicated key.
-///
-/// The default `CryptoProvider` behaviour, which a secure element backed by fixed slots
-/// would have — and which used to leave the association half-switched.
-#[derive(Debug)]
-struct NoDedicatedKey(RustCryptoProvider<FixedRandom>);
-
-impl dlms_cosem_kit::security::CryptoProvider for NoDedicatedKey {
-    fn aead_seal(
-        &self,
-        key: dlms_cosem_kit::security::KeyRef<'_>,
-        suite: SecuritySuite,
-        nonce: &[u8; 12],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> dlms_cosem_kit::Result<[u8; 12]> {
-        self.0.aead_seal(key, suite, nonce, aad, buf)
-    }
-    fn aead_open(
-        &self,
-        key: dlms_cosem_kit::security::KeyRef<'_>,
-        suite: SecuritySuite,
-        nonce: &[u8; 12],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8; 12],
-    ) -> dlms_cosem_kit::Result<()> {
-        self.0.aead_open(key, suite, nonce, aad, buf, tag)
-    }
-    fn gmac(
-        &self,
-        key: dlms_cosem_kit::security::KeyRef<'_>,
-        suite: SecuritySuite,
-        nonce: &[u8; 12],
-        aad: &[&[u8]],
-    ) -> dlms_cosem_kit::Result<[u8; 12]> {
-        self.0.gmac(key, suite, nonce, aad)
-    }
-    fn random(&self, out: &mut [u8]) -> dlms_cosem_kit::Result<()> {
-        self.0.random(out)
-    }
-    fn authentication_key(&self) -> Option<&[u8]> {
-        self.0.authentication_key()
-    }
-    // `set_dedicated_key` is left at its default, which refuses.
-}
-
-/// A server whose provider cannot hold the dedicated key the client delivered **refuses
-/// the association**. Carrying on with the global key set reads like graceful degradation
-/// and is not: the client has already switched to `ded-` tags, so nothing afterwards
-/// decrypts — and a client that asked for a key of its own and silently got the
-/// long-lived one had a security expectation quietly dropped.
-#[test]
-fn a_server_that_cannot_hold_a_dedicated_key_refuses_rather_than_half_switching() {
-    let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0).with_dedicated(true);
-    let mut client_keys = KeyRing::new(GUEK, GAK);
-    client_keys.set_dedicated(Key::new(DEDICATED));
-    let mut client: Client = ClientSession::new(
-        ClientConfig {
-            client_sap: 0x30,
-            system_title: Some(CLIENT_TITLE),
-            security: policy,
-            ..Default::default()
-        },
-        RustCryptoProvider::with_rng(client_keys, FixedRandom(0xA1)),
-    );
-    let mut server = Server::<_, _, 1024>::new(
-        ServerConfig {
-            system_title: Some(SERVER_TITLE),
-            security: SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0),
-            ..Default::default()
-        },
-        TestMeter::default(),
-        NoDedicatedKey(RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xB2))),
-    );
-
-    let mut c = [0u8; 512];
-    let mut s = [0u8; 512];
-    let n = client.associate_request(&mut c).unwrap();
-    let m = server.handle(&c[..n], &mut s).unwrap();
-    match client.handle_associate_response(&s[..m]).unwrap() {
-        AssociationStep::Rejected { result, .. } => {
-            assert_eq!(result, dlms_cosem_kit::acse::AssociationResult::RejectedPermanent);
-        }
-        other => panic!("the association cannot be served and must be refused: {other:?}"),
     }
 }
 
@@ -1199,7 +1050,7 @@ fn a_single_block_is_not_a_value_on_its_own() {
     };
     assert!(!last);
     // The array header claims 120 rows and the block holds a handful of them.
-    assert!(dlms_cosem_kit::axdr::Data::from_bytes_in(data).is_err());
+    assert!(dlms_cosem_kit::axdr::Data::from_bytes(data).is_err());
 }
 
 /// The collector refuses a fragment that is not the next one. A duplicated or reordered
@@ -1241,10 +1092,12 @@ fn a_stray_or_mismatched_block_acknowledgement_is_refused() {
     let m = server.handle(&stray, &mut s).unwrap();
     let mut plain = [0u8; 512];
     assert_eq!(
-        client.handle_response(&s[..m], &mut plain).unwrap(),
-        Response::DataError(DataAccessResult::NoLongGetInProgress),
-        "the standard names this case; a generic refusal would tell the client nothing"
+        s[m - 1],
+        DataAccessResult::NoLongGetInProgress.as_u8(),
+        "the standard names this case; a generic refusal would tell the peer nothing"
     );
+    // This client asked nothing, so to it the refusal answers nothing.
+    assert_eq!(client.handle_response(&s[..m], &mut plain).unwrap(), Response::Stale);
 
     // Start a real transfer, then acknowledge the wrong block.
     let n = client.get_request(AttributeDescriptor::new(7, LOAD_PROFILE, 2), None, &mut c).unwrap();
@@ -1325,7 +1178,7 @@ fn a_load_profile_is_read_over_ciphered_block_transfer() {
 
     // Every block was a protected APDU of its own, so every one spent a counter and
     // none of them can be replayed.
-    assert_eq!(server.peer_invocation_counter(), Some(client.invocation_counter()));
+    assert_eq!(peer_counter(&server), Some(client.invocation_counter()));
 }
 
 /// The audit trail: what the server was asked to do, and what came of it.
@@ -2000,7 +1853,7 @@ fn a_general_ciphering_frame_from_another_system_title_is_refused() {
 /// request, and nothing downstream can tell. The check is cheap and the failure it
 /// prevents is silent.
 #[test]
-fn a_response_under_the_wrong_invoke_id_is_refused() {
+fn a_response_under_the_wrong_invoke_id_is_stale() {
     let (mut client, mut server) = plain_pair();
     assert_eq!(associate(&mut client, &mut server), AssociationStep::Established);
 
@@ -2013,7 +1866,10 @@ fn a_response_under_the_wrong_invoke_id_is_refused() {
     // invocation, leaving everything else exactly as the server built it.
     assert_eq!(s[0], 0xC4);
     s[2] ^= 0x01;
-    assert_eq!(client.handle_response(&s[..m], &mut plain).unwrap_err().kind, ErrorKind::UnexpectedMessage);
+    assert_eq!(client.handle_response(&s[..m], &mut plain).unwrap(), Response::Stale);
+    // The request is still in flight, and its own answer is still accepted.
+    s[2] ^= 0x01;
+    assert!(matches!(client.handle_response(&s[..m], &mut plain).unwrap(), Response::Data(_)));
 }
 
 /// A client that ignores the PDU size the server announced is told so by name, not with
@@ -2045,7 +1901,7 @@ fn a_refusal_answers_in_the_context_that_was_proposed() {
     assert!(!aare.is_accepted());
     assert_eq!(
         aare.application_context,
-        Some(dlms_cosem_kit::acse::ApplicationContext::LogicalNameCiphered),
+        dlms_cosem_kit::acse::ApplicationContext::LogicalNameCiphered,
         "the refusal is about the association the client asked for"
     );
 }
@@ -2344,15 +2200,8 @@ fn a_store_that_reports_success_without_writing_is_refused_rather_than_malformed
 
 /// A device whose counter went backwards can recover, and the exchange tells it how.
 ///
-/// This is the whole point of `invocation-counter-error` carrying a value. A meter that
-/// restarted from stale storage — or a head-end that lost its own record — sends a
-/// counter the peer has already seen. Told only "deciphering error" it retries the same
-/// frame forever and needs a site visit; told the value expected next it can move its
-/// counter forward **deliberately** and carry on.
-///
-/// Deliberately is the operative word: the crate never resynchronises on its own, because
-/// an exception response is unprotected and anyone can forge one. Moving a counter is the
-/// caller's decision, and moving it *backwards* is what burns a key.
+/// The refusal names the counter expected next. The caller moves forward; the crate never does
+/// so by itself, because anyone can forge the refusal.
 #[test]
 fn a_client_whose_counter_went_backwards_can_resynchronise_from_the_refusal() {
     let (mut client, mut server) = ciphered_pair();
@@ -2369,9 +2218,9 @@ fn a_client_whose_counter_went_backwards_can_resynchronise_from_the_refusal() {
         assert!(matches!(client.handle_response(&s[..m], &mut plain).unwrap(), Response::Data(_)));
     }
 
-    // Now the client restarts from a stale value — the failure mode the API is shaped to
-    // make visible, here forced on purpose.
-    client.set_invocation_counter(1);
+    // The server has seen a hundred more, as from a client that then restarted from an old
+    // backup. A counter cannot be moved back, so the server's side moves instead.
+    server.resume_peer(CLIENT_TITLE, client.invocation_counter() + 100).unwrap();
     let n = client.get_request(AttributeDescriptor::new(3, ENERGY, 2), None, &mut c).unwrap();
     let m = server.handle(&c[..n], &mut s).unwrap();
 
@@ -2384,7 +2233,7 @@ fn a_client_whose_counter_went_backwards_can_resynchronise_from_the_refusal() {
     };
 
     // Acting on it is the caller's choice, and one call.
-    client.set_invocation_counter(expected);
+    client.provider().advance_counter_to(expected).unwrap();
     let n = client.get_request(AttributeDescriptor::new(3, ENERGY, 2), None, &mut c).unwrap();
     let m = server.handle(&c[..n], &mut s).unwrap();
     match client.handle_response(&s[..m], &mut plain).unwrap() {

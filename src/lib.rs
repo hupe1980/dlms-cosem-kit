@@ -1,8 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-// Everything in this crate faces the network before any key has been checked, so the
-// ways a decoder can abort the process are denied outright rather than reviewed.
+// Input arrives before any key has been checked, so nothing here may abort the process.
 #![deny(
     clippy::panic,
     clippy::unwrap_used,
@@ -15,10 +14,8 @@
 #![warn(clippy::pedantic)]
 // A test is allowed to abort: that is what a failing assertion is.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::panic, clippy::expect_used))]
-// Bounds-checked indexing and checked arithmetic are the deeper hygiene: every site in
-// this crate is guarded by a preceding length check, but the lints cannot see that, so
-// they live behind `--cfg dlms_audit`, which CI turns on for an audit pass. A cfg rather
-// than a feature, so `--all-features` and docs.rs never trip over them.
+// Advisory: the lints cannot see the length checks that guard each site. A cfg and not a feature,
+// so that `--all-features` leaves it off.
 #![cfg_attr(dlms_audit, warn(clippy::indexing_slicing, clippy::arithmetic_side_effects))]
 #![allow(
     clippy::missing_errors_doc,
@@ -37,7 +34,33 @@
     clippy::many_single_char_names,
     clippy::struct_field_names
 )]
-#![doc = include_str!("../README.md")]
+// The examples in it use the default features.
+#![cfg_attr(
+    all(
+        feature = "std",
+        feature = "client",
+        feature = "server",
+        feature = "hdlc",
+        feature = "wrapper",
+        feature = "p1",
+        feature = "suite0",
+        feature = "obis-names"
+    ),
+    doc = include_str!("../README.md")
+)]
+#![cfg_attr(
+    not(all(
+        feature = "std",
+        feature = "client",
+        feature = "server",
+        feature = "hdlc",
+        feature = "wrapper",
+        feature = "p1",
+        feature = "suite0",
+        feature = "obis-names"
+    )),
+    doc = "DLMS/COSEM (IEC 62056): client, server and codec. See the README."
+)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -45,7 +68,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-/// Recipes for meter clients and servers using the default features.
+/// Recipes for clients, servers and pushes, with the default features.
 #[cfg(all(
     feature = "std",
     feature = "client",

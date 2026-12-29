@@ -1,21 +1,12 @@
-//! A protocol translator: hexadecimal in, a decoded APDU out.
+//! Hexadecimal in, a decoded APDU out.
 //!
 //! ```sh
 //! cargo run --example decode                       # a few built-in samples
 //! cargo run --example decode -- C001810003 0100010800FF0200
 //! ```
 //!
-//! This is the shape of tool you reach for with a capture in one hand and a meter that
-//! will not answer in the other, and it shows two things the codec is built around.
-//!
-//! **A decoding failure names a byte.** `Error` carries the offset it happened at, so the
-//! output is `byte 7: invalid tag 0x1b` rather than "parse error" — which is the
-//! difference between a five-minute fix and an afternoon.
-//!
-//! **A protected APDU decodes without a key.** A ciphered service comes back with its
-//! security header intact: the suite, the protection bits and the invocation counter are
-//! all readable, and only the payload is not. A translator, a router or a fuzzer needs
-//! that; a stack that could not do it would make every protected capture opaque.
+//! An error names the byte it happened at. A protected APDU decodes without a key as far as its
+//! security header: suite, protection and invocation counter.
 
 use dlms_cosem_kit::axdr::Data;
 use dlms_cosem_kit::codec::Decode;

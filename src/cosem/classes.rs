@@ -7,6 +7,10 @@
 //! attribute and method lists; the rest carry a name and version so that a translator
 //! can still label an object and a generic server can still host it, which is more than
 //! refusing to decode it would give anyone.
+//!
+//! Derived from another implementation, not read from the Blue Book: the types in classes 30
+//! and 64, attributes 4 to 6 of class 30, attribute 7 of class 40, and methods 3 and 4 of
+//! class 70.
 
 use super::class::{
     AttrType::{
@@ -273,10 +277,10 @@ interface_classes! {
         9 "device_address": LongUnsigned Read;
     }
 
-    /// Where a value is captured to, and how a display is composed.
+    /// Captured values packed into one octet string, with a template that describes it.
     CompactData = 62 v 1, "Compact data" {
         1 "logical_name": ObisCode Read;
-        2 "buffer": OctetString Read;
+        2 "compact_buffer": OctetString Read;
         3 "capture_objects": Array ReadWrite;
         4 "template_id": Unsigned ReadWrite;
         5 "template_description": OctetString Read;
@@ -288,7 +292,7 @@ interface_classes! {
     /// Keys, certificates and the security policy of an association.
     SecuritySetup = 64 v 1, "Security setup" {
         1 "logical_name": ObisCode Read;
-        2 "security_policy": Unsigned Read;
+        2 "security_policy": Enum Read;
         3 "security_suite": Enum Read;
         4 "client_system_title": OctetString Read;
         5 "server_system_title": OctetString Read;
@@ -311,6 +315,8 @@ interface_classes! {
         4 "control_mode": Enum ReadWrite;
         fn 1 "remote_disconnect";
         fn 2 "remote_reconnect";
+        fn 3 "manual_disconnect";
+        fn 4 "manual_reconnect";
     }
 
     /// Limits a monitored value, disconnecting or running a script when it is exceeded.
@@ -336,7 +342,7 @@ interface_classes! {
         4 "communication_window": Array ReadWrite;
         5 "randomisation_start_interval": LongUnsigned ReadWrite;
         6 "number_of_retries": Unsigned ReadWrite;
-        7 "repetition_delay": LongUnsigned ReadWrite;
+        7 "repetition_delay": Structure ReadWrite;
         8 "port_reference": ObisCode Read;
         9 "push_client_sap": Integer ReadWrite;
         10 "push_protection_parameters": Array ReadWrite;
@@ -360,8 +366,11 @@ interface_classes! {
     /// Cryptographic protection of a value independent of the association.
     DataProtection = 30 v 0, "Data protection" {
         1 "logical_name": ObisCode Read;
-        2 "protection_buffer": Array Read;
+        2 "protection_buffer": OctetString Read;
         3 "protection_object_list": Array ReadWrite;
+        4 "protection_parameters_get": Array ReadWrite;
+        5 "protection_parameters_set": Array ReadWrite;
+        6 "required_protection": Enum ReadWrite;
         fn 1 "get_protected_attributes";
         fn 2 "set_protected_attributes";
         fn 3 "invoke_protected_method";

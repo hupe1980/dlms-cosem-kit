@@ -1,4 +1,4 @@
-//! The object model does not depend on the application layer (D4).
+//! The object model does not depend on the application layer.
 //!
 //! `cosem` says what a meter *is*; `xdlms` says how to ask it. The rule is cheap to break
 //! by one `use`, and nothing in the type system notices, so it is checked here on the

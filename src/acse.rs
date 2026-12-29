@@ -9,6 +9,8 @@
 //! way that looks like a different bug. So each is a typed field here, and an unknown
 //! value is preserved rather than defaulted.
 
+use core::fmt;
+
 use crate::ber::{Tlv, iter_tlv, read_tlv, write_constructed, write_tlv};
 use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, Writer};
 
@@ -32,9 +34,10 @@ pub enum Referencing {
 }
 
 /// Which naming and protection the association uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApplicationContext {
     /// Logical-name referencing, no ciphering.
+    #[default]
     LogicalName,
     /// Short-name referencing, no ciphering.
     ShortName,
@@ -98,17 +101,6 @@ impl ApplicationContext {
     #[must_use]
     pub const fn referencing(self) -> Referencing {
         if self.is_logical_name() { Referencing::LogicalName } else { Referencing::ShortName }
-    }
-
-    /// The same context with ciphering switched on or off.
-    #[must_use]
-    pub const fn with_ciphering(self, ciphered: bool) -> Self {
-        match (self.is_logical_name(), ciphered) {
-            (true, false) => Self::LogicalName,
-            (true, true) => Self::LogicalNameCiphered,
-            (false, false) => Self::ShortName,
-            (false, true) => Self::ShortNameCiphered,
-        }
     }
 }
 
@@ -182,7 +174,7 @@ pub enum AssociationResult {
     Accepted,
     /// Refused, and asking again will not help.
     RejectedPermanent,
-    /// Refused for now.
+    /// Refused.
     RejectedTransient,
     /// A value this crate does not know.
     Other(u8),
@@ -232,6 +224,8 @@ pub enum UserDiagnostic {
     /// The proposed application context is not supported — usually a client asking for
     /// ciphering from a meter that has none, or short names from a logical-name meter.
     ApplicationContextNameNotSupported,
+    /// The calling system title is missing where one is needed, or not usable.
+    CallingApTitleNotRecognised,
     /// The mechanism name is not one the server knows.
     AuthenticationMechanismNameNotRecognised,
     /// The server requires a mechanism name and none was offered.
@@ -252,6 +246,7 @@ impl UserDiagnostic {
             0 => Self::Null,
             1 => Self::NoReasonGiven,
             2 => Self::ApplicationContextNameNotSupported,
+            3 => Self::CallingApTitleNotRecognised,
             11 => Self::AuthenticationMechanismNameNotRecognised,
             12 => Self::AuthenticationMechanismNameRequired,
             13 => Self::AuthenticationFailure,
@@ -267,6 +262,7 @@ impl UserDiagnostic {
             Self::Null => 0,
             Self::NoReasonGiven => 1,
             Self::ApplicationContextNameNotSupported => 2,
+            Self::CallingApTitleNotRecognised => 3,
             Self::AuthenticationMechanismNameNotRecognised => 11,
             Self::AuthenticationMechanismNameRequired => 12,
             Self::AuthenticationFailure => 13,
@@ -314,10 +310,12 @@ impl ReleaseReason {
 }
 
 /// The client's association request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// `Debug` does not print the authentication value, which may be a password.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Aarq<'a> {
-    /// Which naming and protection.
-    pub application_context: Option<ApplicationContext>,
+    /// Which naming and protection. Mandatory: a request without one does not decode.
+    pub application_context: ApplicationContext,
     /// The server's system title, when the client names it.
     pub called_ap_title: Option<&'a [u8]>,
     /// The client's system title. Required for GMAC and for any ciphered context,
@@ -335,12 +333,25 @@ pub struct Aarq<'a> {
     pub user_information: Option<&'a [u8]>,
 }
 
+impl fmt::Debug for Aarq<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Aarq")
+            .field("application_context", &self.application_context)
+            .field("called_ap_title", &self.called_ap_title)
+            .field("calling_ap_title", &self.calling_ap_title)
+            .field("calling_ae_qualifier", &self.calling_ae_qualifier)
+            .field("sender_acse_requirements", &self.sender_acse_requirements)
+            .field("mechanism_name", &self.mechanism_name)
+            .field("calling_authentication_value", &self.calling_authentication_value.map(|_| "[REDACTED]"))
+            .field("user_information", &self.user_information)
+            .finish()
+    }
+}
+
 impl Encode for Aarq<'_> {
     fn encode(&self, w: &mut dyn Writer) -> Result<()> {
         write_constructed(w, 0x60, |w| {
-            if let Some(ctx) = self.application_context {
-                write_constructed(w, 0xA1, |w| write_tlv(w, 0x06, &oid(1, ctx.arc())))?;
-            }
+            write_constructed(w, 0xA1, |w| write_tlv(w, 0x06, &oid(1, self.application_context.arc())))?;
             if let Some(t) = self.called_ap_title {
                 write_constructed(w, 0xA2, |w| write_tlv(w, 0x04, t))?;
             }
@@ -373,21 +384,29 @@ impl<'a> Decode<'a> for Aarq<'a> {
         if outer.tag != 0x60 {
             return Err(Error::new(ErrorKind::InvalidTag(outer.tag), outer.offset));
         }
+        let mut context = None;
+        let mut requirements = None;
         let mut out = Self::default();
         for tlv in iter_tlv(outer.value, outer.offset) {
             let tlv = tlv?;
+            let at = tlv.offset;
             match tlv.context_number() {
-                Some(1) => out.application_context = Some(ApplicationContext::from_arc(oid_arc(&tlv)?)),
-                Some(2) => out.called_ap_title = Some(inner_octets(&tlv, 0x04)?),
-                Some(6) => out.calling_ap_title = Some(inner_octets(&tlv, 0x04)?),
-                Some(7) => out.calling_ae_qualifier = Some(inner_octets(&tlv, 0x04)?),
-                Some(10) => out.sender_acse_requirements = authentication_bit(tlv.value),
-                Some(11) => out.mechanism_name = Some(AuthMechanism::from_arc(implicit_oid_arc(&tlv)?)),
-                Some(12) => out.calling_authentication_value = Some(inner_octets(&tlv, 0x80)?),
-                Some(30) => out.user_information = Some(inner_octets(&tlv, 0x04)?),
+                Some(1) => once(&mut context, oid_arc(&tlv, 1)?, at)?,
+                Some(2) => once(&mut out.called_ap_title, inner_octets(&tlv, 0x04)?, at)?,
+                Some(6) => once(&mut out.calling_ap_title, inner_octets(&tlv, 0x04)?, at)?,
+                Some(7) => once(&mut out.calling_ae_qualifier, inner_octets(&tlv, 0x04)?, at)?,
+                Some(10) => once(&mut requirements, authentication_bit(tlv.value), at)?,
+                Some(11) => {
+                    let mechanism = AuthMechanism::from_arc(check_oid(tlv.value, at, 2)?);
+                    once(&mut out.mechanism_name, mechanism, at)?;
+                }
+                Some(12) => once(&mut out.calling_authentication_value, inner_octets(&tlv, 0x80)?, at)?,
+                Some(30) => once(&mut out.user_information, inner_octets(&tlv, 0x04)?, at)?,
                 _ => {}
             }
         }
+        out.application_context = ApplicationContext::from_arc(mandatory(context, outer.offset)?);
+        out.sender_acse_requirements = requirements.unwrap_or(false);
         Ok(out)
     }
 }
@@ -396,7 +415,7 @@ impl<'a> Decode<'a> for Aarq<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Aare<'a> {
     /// Which naming and protection the server agrees to.
-    pub application_context: Option<ApplicationContext>,
+    pub application_context: ApplicationContext,
     /// Accepted or refused.
     pub result: AssociationResult,
     /// Why.
@@ -415,12 +434,13 @@ pub struct Aare<'a> {
     pub user_information: Option<&'a [u8]>,
 }
 
+/// A refusal without a reason. An answer must say that it accepts.
 impl Default for Aare<'_> {
     fn default() -> Self {
         Self {
-            application_context: None,
-            result: AssociationResult::Accepted,
-            diagnostic: Diagnostic::User(UserDiagnostic::Null),
+            application_context: ApplicationContext::LogicalName,
+            result: AssociationResult::RejectedPermanent,
+            diagnostic: Diagnostic::User(UserDiagnostic::NoReasonGiven),
             responding_ap_title: None,
             responder_acse_requirements: false,
             mechanism_name: None,
@@ -441,9 +461,7 @@ impl Aare<'_> {
 impl Encode for Aare<'_> {
     fn encode(&self, w: &mut dyn Writer) -> Result<()> {
         write_constructed(w, 0x61, |w| {
-            if let Some(ctx) = self.application_context {
-                write_constructed(w, 0xA1, |w| write_tlv(w, 0x06, &oid(1, ctx.arc())))?;
-            }
+            write_constructed(w, 0xA1, |w| write_tlv(w, 0x06, &oid(1, self.application_context.arc())))?;
             write_constructed(w, 0xA2, |w| write_tlv(w, 0x02, &[self.result.as_u8()]))?;
             write_constructed(w, 0xA3, |w| match self.diagnostic {
                 Diagnostic::User(d) => write_constructed(w, 0xA1, |w| write_tlv(w, 0x02, &[d.as_u8()])),
@@ -475,39 +493,46 @@ impl<'a> Decode<'a> for Aare<'a> {
         if outer.tag != 0x61 {
             return Err(Error::new(ErrorKind::InvalidTag(outer.tag), outer.offset));
         }
+        let (mut context, mut result, mut diagnostic, mut requirements) = (None, None, None, None);
         let mut out = Self::default();
         for tlv in iter_tlv(outer.value, outer.offset) {
             let tlv = tlv?;
+            let at = tlv.offset;
             match tlv.context_number() {
-                Some(1) => out.application_context = Some(ApplicationContext::from_arc(oid_arc(&tlv)?)),
-                Some(2) => {
-                    let inner = read_tlv(&mut tlv.reader())?;
-                    out.result = AssociationResult::from_u8(inner.as_u8()?);
-                }
+                Some(1) => once(&mut context, oid_arc(&tlv, 1)?, at)?,
+                Some(2) => once(&mut result, only(&tlv)?.as_u8()?, at)?,
                 Some(3) => {
-                    let inner = read_tlv(&mut tlv.reader())?;
-                    let value = read_tlv(&mut inner.reader())?.as_u8()?;
-                    out.diagnostic = match inner.context_number() {
+                    let source = only(&tlv)?;
+                    let value = only(&source)?.as_u8()?;
+                    let value = match source.context_number() {
                         Some(1) => Diagnostic::User(UserDiagnostic::from_u8(value)),
-                        _ => Diagnostic::Provider(value),
+                        Some(2) => Diagnostic::Provider(value),
+                        _ => return Err(Error::new(ErrorKind::InvalidTag(source.tag), source.offset)),
                     };
+                    once(&mut diagnostic, value, at)?;
                 }
-                Some(4) => out.responding_ap_title = Some(inner_octets(&tlv, 0x04)?),
-                Some(8) => out.responder_acse_requirements = authentication_bit(tlv.value),
-                Some(9) => out.mechanism_name = Some(AuthMechanism::from_arc(implicit_oid_arc(&tlv)?)),
-                Some(10) => out.responding_authentication_value = Some(inner_octets(&tlv, 0x80)?),
-                Some(30) => out.user_information = Some(inner_octets(&tlv, 0x04)?),
+                Some(4) => once(&mut out.responding_ap_title, inner_octets(&tlv, 0x04)?, at)?,
+                Some(8) => once(&mut requirements, authentication_bit(tlv.value), at)?,
+                Some(9) => {
+                    let mechanism = AuthMechanism::from_arc(check_oid(tlv.value, at, 2)?);
+                    once(&mut out.mechanism_name, mechanism, at)?;
+                }
+                Some(10) => once(&mut out.responding_authentication_value, inner_octets(&tlv, 0x80)?, at)?,
+                Some(30) => once(&mut out.user_information, inner_octets(&tlv, 0x04)?, at)?,
                 _ => {}
             }
         }
+        out.application_context = ApplicationContext::from_arc(mandatory(context, outer.offset)?);
+        out.result = AssociationResult::from_u8(mandatory(result, outer.offset)?);
+        out.diagnostic = mandatory(diagnostic, outer.offset)?;
+        out.responder_acse_requirements = requirements.unwrap_or(false);
         Ok(out)
     }
 }
 
 /// The server's answer to a release request.
 ///
-/// Values from ISO/IEC 8650-1 `Release-response-reason`, which Gurux agrees with; the
-/// Green Book excerpt on disk does not print them (derived).
+/// Values from ISO/IEC 8650-1 `Release-response-reason`, confirmed in Gurux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseResponseReason {
     /// The association is released.
@@ -588,9 +613,10 @@ macro_rules! release_codec {
                 let mut out = Self::default();
                 for tlv in iter_tlv(outer.value, outer.offset) {
                     let tlv = tlv?;
+                    let at = tlv.offset;
                     match tlv.context_number() {
-                        Some(0) => out.reason = Some($reason::from_u8(tlv.as_u8()?)),
-                        Some(30) => out.user_information = Some(inner_octets(&tlv, 0x04)?),
+                        Some(0) => once(&mut out.reason, $reason::from_u8(tlv.as_u8()?), at)?,
+                        Some(30) => once(&mut out.user_information, inner_octets(&tlv, 0x04)?, at)?,
                         _ => {}
                     }
                 }
@@ -612,25 +638,45 @@ fn oid(branch: u8, arc: u8) -> [u8; 7] {
     out
 }
 
+/// Record a field, refusing one that appears twice: two readers could pick different ones.
+fn once<T>(slot: &mut Option<T>, value: T, offset: usize) -> Result<()> {
+    if slot.replace(value).is_some() {
+        return Err(Error::new(ErrorKind::InvalidValue, offset));
+    }
+    Ok(())
+}
+
+/// A field the APDU must have.
+fn mandatory<T>(field: Option<T>, offset: usize) -> Result<T> {
+    field.ok_or_else(|| Error::new(ErrorKind::InvalidValue, offset))
+}
+
+/// The one TLV an explicitly tagged field contains.
+fn only<'a>(tlv: &Tlv<'a>) -> Result<Tlv<'a>> {
+    let mut r = tlv.reader();
+    let inner = read_tlv(&mut r)?;
+    if !r.is_empty() {
+        return Err(r.err(ErrorKind::InvalidLength));
+    }
+    Ok(inner)
+}
+
 /// The final arc of an object identifier inside an explicitly tagged container.
-fn oid_arc(tlv: &Tlv<'_>) -> Result<u8> {
-    let inner = read_tlv(&mut tlv.reader())?;
+fn oid_arc(tlv: &Tlv<'_>, branch: u8) -> Result<u8> {
+    let inner = only(tlv)?;
     if inner.tag != 0x06 {
         return Err(Error::new(ErrorKind::InvalidTag(inner.tag), inner.offset));
     }
-    check_oid_prefix(inner.value, inner.offset)
+    check_oid(inner.value, inner.offset, branch)
 }
 
-/// The final arc of an implicitly tagged object identifier.
-fn implicit_oid_arc(tlv: &Tlv<'_>) -> Result<u8> {
-    check_oid_prefix(tlv.value, tlv.offset)
-}
-
-fn check_oid_prefix(value: &[u8], offset: usize) -> Result<u8> {
-    if value.len() != 7 || value[..5] != OID_PREFIX {
-        return Err(Error::new(ErrorKind::InvalidValue, offset));
+/// The final arc of a DLMS object identifier of this branch: 1 for application contexts, 2
+/// for authentication mechanisms.
+fn check_oid(value: &[u8], offset: usize, branch: u8) -> Result<u8> {
+    match value.strip_prefix(&OID_PREFIX) {
+        Some([b, arc]) if *b == branch => Ok(*arc),
+        _ => Err(Error::new(ErrorKind::InvalidValue, offset)),
     }
-    Ok(value[6])
 }
 
 /// The contents of a single TLV of tag `expected` inside `tlv`.
@@ -639,7 +685,7 @@ fn inner_octets<'a>(tlv: &Tlv<'a>, expected: u8) -> Result<&'a [u8]> {
         // An implicit octet string: the contents are the value itself.
         return Ok(tlv.value);
     }
-    let inner = read_tlv(&mut tlv.reader())?;
+    let inner = only(tlv)?;
     if inner.tag != expected {
         return Err(Error::new(ErrorKind::InvalidTag(inner.tag), inner.offset));
     }
@@ -660,6 +706,7 @@ fn authentication_bit(value: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::codec::SliceWriter;
+    use alloc::vec;
 
     #[test]
     fn the_context_and_mechanism_oids_are_the_dlms_ua_arcs() {
@@ -670,7 +717,7 @@ mod tests {
     #[test]
     fn a_low_level_security_aarq_round_trips() {
         let aarq = Aarq {
-            application_context: Some(ApplicationContext::LogicalName),
+            application_context: ApplicationContext::LogicalName,
             calling_ap_title: None,
             sender_acse_requirements: true,
             mechanism_name: Some(AuthMechanism::Low),
@@ -695,7 +742,7 @@ mod tests {
         let title = [0x4Du8, 0x4D, 0x4D, 0x00, 0x00, 0xBC, 0x61, 0x4E];
         let challenge = [0xAAu8; 16];
         let aarq = Aarq {
-            application_context: Some(ApplicationContext::LogicalNameCiphered),
+            application_context: ApplicationContext::LogicalNameCiphered,
             calling_ap_title: Some(&title),
             sender_acse_requirements: true,
             mechanism_name: Some(AuthMechanism::HighGmac),
@@ -710,13 +757,13 @@ mod tests {
         assert_eq!(back.calling_ap_title, Some(&title[..]));
         assert_eq!(back.calling_authentication_value, Some(&challenge[..]));
         assert_eq!(back.mechanism_name, Some(AuthMechanism::HighGmac));
-        assert!(back.application_context.unwrap().is_ciphered());
+        assert!(back.application_context.is_ciphered());
     }
 
     #[test]
     fn an_accepted_aare_round_trips() {
         let aare = Aare {
-            application_context: Some(ApplicationContext::LogicalName),
+            application_context: ApplicationContext::LogicalName,
             result: AssociationResult::Accepted,
             diagnostic: Diagnostic::User(UserDiagnostic::Null),
             user_information: Some(&[
@@ -799,13 +846,59 @@ mod tests {
 
     #[test]
     fn an_unknown_context_arc_is_kept_not_defaulted() {
-        let aarq = Aarq { application_context: Some(ApplicationContext::Other(9)), ..Default::default() };
+        let aarq = Aarq { application_context: ApplicationContext::Other(9), ..Default::default() };
         let mut buf = [0u8; 64];
         let mut w = SliceWriter::new(&mut buf);
         aarq.encode(&mut w).unwrap();
-        assert_eq!(
-            Aarq::from_bytes(w.as_slice()).unwrap().application_context,
-            Some(ApplicationContext::Other(9))
-        );
+        assert_eq!(Aarq::from_bytes(w.as_slice()).unwrap().application_context, ApplicationContext::Other(9));
+    }
+
+    /// `60 0B A1 09 06 07 60 85 74 05 08 01 01`: the smallest AARQ there is.
+    const AARQ: [u8; 13] = [0x60, 0x0B, 0xA1, 0x09, 0x06, 0x07, 0x60, 0x85, 0x74, 0x05, 0x08, 0x01, 0x01];
+
+    #[test]
+    fn mandatory_fields_are_mandatory() {
+        assert_eq!(Aarq::from_bytes(&AARQ).unwrap().application_context, ApplicationContext::LogicalName);
+        assert!(Aarq::from_bytes(&[0x60, 0x00]).is_err(), "no context");
+        assert!(Aare::from_bytes(&[0x61, 0x00]).is_err(), "an empty AARE accepts nothing");
+        let aare = [
+            0x61, 0x17, 0xA1, 0x09, 0x06, 0x07, 0x60, 0x85, 0x74, 0x05, 0x08, 0x01, 0x01, // context
+            0xA2, 0x03, 0x02, 0x01, 0x00, // result
+            0xA3, 0x05, 0xA1, 0x03, 0x02, 0x01, 0x00, // diagnostic
+        ];
+        assert!(Aare::from_bytes(&aare).unwrap().is_accepted());
+        // Without the result, and without the diagnostic.
+        let mut short = aare[..13].to_vec();
+        short.extend_from_slice(&aare[18..]);
+        short[1] = 0x12;
+        assert!(Aare::from_bytes(&short).is_err());
+        let mut short = aare[..18].to_vec();
+        short[1] = 0x10;
+        assert!(Aare::from_bytes(&short).is_err());
+    }
+
+    #[test]
+    fn a_name_from_the_wrong_branch_is_not_a_name() {
+        let mut mechanism_as_context = AARQ;
+        mechanism_as_context[11] = 0x02;
+        assert!(Aarq::from_bytes(&mechanism_as_context).is_err());
+    }
+
+    #[test]
+    fn a_field_that_appears_twice_or_trails_bytes_is_refused() {
+        let mut twice = vec![0x60, 0x16];
+        twice.extend_from_slice(&AARQ[2..]);
+        twice.extend_from_slice(&AARQ[2..]);
+        assert!(Aarq::from_bytes(&twice).is_err());
+        let trailing =
+            [0x60, 0x0D, 0xA1, 0x0B, 0x06, 0x07, 0x60, 0x85, 0x74, 0x05, 0x08, 0x01, 0x01, 0x05, 0x00];
+        assert!(Aarq::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn a_password_is_not_printed() {
+        let aarq = Aarq { calling_authentication_value: Some(b"\xAB\xAB"), ..Default::default() };
+        let printed = alloc::format!("{aarq:?}");
+        assert!(printed.contains("REDACTED") && !printed.contains("171"), "{printed}");
     }
 }

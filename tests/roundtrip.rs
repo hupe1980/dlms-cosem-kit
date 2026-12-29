@@ -1,9 +1,8 @@
 //! Is every encoder the inverse of its decoder?
 //!
-//! `tests/robustness.rs` starts from bytes and asks whether a decoder survives them. That
-//! can only reach the variants a decoder produces, so it is blind to the opposite defect:
-//! **a variant that encodes and never decodes back**, or decodes back as something else.
-//! A missing arm, a field written and not read, an `OPTIONAL` whose usage flag is
+//! Every variant of every service is built explicitly, with seeded-random contents, and must
+//! survive `decode(encode(v))` as a value and as bytes. `tests/robustness.rs` starts from bytes
+//! and so cannot find a variant that never decodes back.
 //! forgotten — none of them can be seen from the byte side, because no byte string the
 //! harness generates will ever exercise the arm that is not there.
 //!
@@ -374,14 +373,14 @@ fn the_access_bodies_round_trip_with_the_optional_field_both_ways() {
         AccessRequestSpecification::Get(attribute(&mut rng)),
         AccessRequestSpecification::Set(attribute(&mut rng)),
         AccessRequestSpecification::Action(method(&mut rng)),
-        AccessRequestSpecification::GetWithSelection(AttributeDescriptorWithSelection {
+        AccessRequestSpecification::GetWithSelection {
             descriptor: attribute(&mut rng),
-            access: Some(SelectiveAccess { selector: 1, parameters: data(&mut rng, 1, &mut arena) }),
-        }),
-        AccessRequestSpecification::SetWithSelection(AttributeDescriptorWithSelection {
+            access: SelectiveAccess { selector: 1, parameters: data(&mut rng, 1, &mut arena) },
+        },
+        AccessRequestSpecification::SetWithSelection {
             descriptor: attribute(&mut rng),
-            access: None,
-        }),
+            access: SelectiveAccess { selector: 2, parameters: data(&mut rng, 1, &mut arena) },
+        },
     ];
     let mut spec_bytes = Vec::new();
     for s in &specs {
@@ -459,7 +458,7 @@ fn the_association_apdus_round_trip() {
         {
             round_trips(
                 &Aarq {
-                    application_context: Some(context),
+                    application_context: context,
                     called_ap_title: None,
                     calling_ap_title: Some(title),
                     calling_ae_qualifier: None,
@@ -487,7 +486,7 @@ fn the_association_apdus_round_trip() {
         ] {
             round_trips(
                 &Aare {
-                    application_context: Some(ApplicationContext::LogicalNameCiphered),
+                    application_context: ApplicationContext::LogicalNameCiphered,
                     result,
                     diagnostic,
                     responding_ap_title: Some(title),

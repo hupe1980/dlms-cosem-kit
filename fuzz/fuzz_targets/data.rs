@@ -1,9 +1,5 @@
 #![no_main]
-//! The A-XDR decoder, including the lazy sequences.
-//!
-//! Decoding a sequence only validates it; the values are not built until they are
-//! iterated, so a target that stops at `from_bytes` would never reach the code where a
-//! length lie actually lands. This one walks everything.
+//! The A-XDR decoder, including the lazy sequences: they are walked, not only validated.
 
 use dlms_cosem_kit::axdr::Data;
 use dlms_cosem_kit::codec::Decode;

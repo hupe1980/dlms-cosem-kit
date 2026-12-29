@@ -234,7 +234,6 @@ mod tests {
         assert_eq!(r.next_pdu(&header).unwrap_err().kind, ErrorKind::InvalidLength);
     }
 
-    /// 003-checked-clock-and-links/SR-001
     #[test]
     fn a_reply_from_the_wrong_peer_is_refused_on_its_header() {
         let r = StreamReassembler::new(1024).with_peer(0x0001, 0x0010);
@@ -251,7 +250,6 @@ mod tests {
         assert!(StreamReassembler::new(1024).header(&wrong_source).unwrap().is_some());
     }
 
-    /// 003-checked-clock-and-links/SR-002
     #[test]
     fn a_zero_maximum_admits_only_empty_apdus() {
         let r = StreamReassembler::new(0);

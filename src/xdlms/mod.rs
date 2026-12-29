@@ -5,17 +5,10 @@
 //! intact, so a translator, a fuzzer or a router can handle it without a key, and
 //! [`crate::security`] turns one back into a plain APDU.
 //!
-//! Three things here are worth knowing before reading the types:
-//!
-//! * **The conformance block is negotiated, and then enforced.** Every service checks it
-//!   before encoding, so a client cannot send an APDU the server said it does not
-//!   understand.
-//! * **`with-list` is about latency, not bytes.** The batched forms answer with one
-//!   result per item, so a denied object costs its own slot instead of the whole exchange.
-//! * **Two segmentation mechanisms live here and they are not alternatives.** Block
-//!   transfer cuts a *value* into APDUs; [`GbtSender`] and [`GbtReceiver`] cut an *APDU*
-//!   into blocks whatever service it carries. HDLC's, which cuts an APDU into frames, is a
-//!   third and is in [`crate::transport::hdlc`].
+//! * Every service is checked against the negotiated conformance before it is encoded.
+//! * The `with-list` forms answer with one result per item.
+//! * Service block transfer cuts a *value* into APDUs. [`GbtSender`] and [`GbtReceiver`] cut an
+//!   *APDU* into blocks. HDLC, in `transport::hdlc`, cuts an APDU into frames.
 
 mod access;
 mod apdu;
@@ -43,8 +36,8 @@ pub use descriptor::{
 };
 pub use error::{ConfirmedServiceError, ExceptionResponse, ServiceError, StateError};
 pub use gbt::{
-    BlockControl, GBT_WINDOW_MAX, GbtAction, GbtReceiver, GbtRecvCursor, GbtSendCursor, GbtSender,
-    GeneralBlockTransfer,
+    BlockControl, GBT_MAX_STALLED_ROUNDS, GBT_WINDOW_MAX, GbtAction, GbtReceiver, GbtRecvCursor,
+    GbtSendCursor, GbtSender, GeneralBlockTransfer,
 };
 pub use initiate::{DLMS_VERSION, InitiateRequest, InitiateResponse, VAA_NAME_LN};
 pub use notify::{DataNotification, EventNotification, OptionalDateTime};
@@ -58,8 +51,7 @@ pub use service::{
 };
 #[cfg(feature = "sn")]
 pub use sn::{
-    ATTRIBUTE_STRIDE, CURRENT_ASSOCIATION_SN, InformationReportRequest, ObjectName, ReadRequest,
-    ReadResponse, ReadResult, UnconfirmedWriteRequest, VariableAccess, WriteRequest, WriteResponse,
-    WriteResult,
+    CURRENT_ASSOCIATION_SN, InformationReportRequest, ObjectName, ReadRequest, ReadResponse, ReadResult,
+    VariableAccess, WriteRequest, WriteResponse, WriteResult,
 };
 pub use tag::{ApduTag, Protection};

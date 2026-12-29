@@ -41,11 +41,8 @@ pub enum ErrorKind {
     DepthExceeded,
     /// A value that would take more work to expand than any real one needs.
     ///
-    /// The sibling of [`ErrorKind::DepthExceeded`]: depth bounds how far a decoder
-    /// recurses, this bounds how *wide* it goes. A compact array's type description
-    /// multiplies — `array 7425 of array 285 of array 257` is fourteen bytes describing
-    /// half a billion values — so the cost of walking one must be bounded before it is
-    /// walked, not discovered while walking it.
+    /// A compact array's type description multiplies: a few bytes can describe millions of
+    /// values. The work one value may cost is bounded by its encoded length.
     WorkExceeded,
     /// The output buffer is full.
     BufferTooSmall {
@@ -247,9 +244,9 @@ impl<'a> Reader<'a> {
 
     /// Take exactly `N` bytes as an array.
     pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let s = self.take(N)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(s);
+        self.ensure(N)?;
+        let out = *self.rest().first_chunk::<N>().ok_or_else(|| self.err(ErrorKind::InvalidLength))?;
+        self.pos = self.pos.saturating_add(N);
         Ok(out)
     }
 
@@ -309,6 +306,20 @@ impl<'a> Reader<'a> {
     /// bytes. `n` above four, and the indefinite form `0x80`, are refused — DLMS uses
     /// neither and accepting them widens the attack surface for nothing.
     pub fn length(&mut self) -> Result<usize> {
+        self.or_rewind(Self::length_inner)
+    }
+
+    /// Run `f`, and put the position back when it fails.
+    fn or_rewind<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let start = self.pos;
+        let out = f(self);
+        if out.is_err() {
+            self.pos = start;
+        }
+        out
+    }
+
+    fn length_inner(&mut self) -> Result<usize> {
         let first = self.u8()?;
         if first < 0x80 {
             return Ok(usize::from(first));
@@ -327,8 +338,10 @@ impl<'a> Reader<'a> {
 
     /// A length followed by that many bytes.
     pub fn length_prefixed(&mut self) -> Result<&'a [u8]> {
-        let n = self.length()?;
-        self.take(n)
+        self.or_rewind(|r| {
+            let n = r.length()?;
+            r.take(n)
+        })
     }
 
     /// Run `f` over the next `n` bytes in a reader of their own, and require it to
@@ -338,22 +351,24 @@ impl<'a> Reader<'a> {
     /// past its own field — the single most common way a protocol parser is made to
     /// read out of bounds elsewhere in the frame.
     pub fn nested<T>(&mut self, n: usize, f: impl FnOnce(&mut Reader<'a>) -> Result<T>) -> Result<T> {
-        let base = self.offset();
-        let bytes = self.take(n)?;
-        let mut inner = Reader::with_base(bytes, base);
-        let out = f(&mut inner)?;
-        if !inner.is_empty() {
-            return Err(inner.err(ErrorKind::InvalidLength));
-        }
-        Ok(out)
+        self.or_rewind(|r| {
+            let base = r.offset();
+            let bytes = r.take(n)?;
+            let mut inner = Reader::with_base(bytes, base);
+            let out = f(&mut inner)?;
+            if !inner.is_empty() {
+                return Err(inner.err(ErrorKind::InvalidLength));
+            }
+            Ok(out)
+        })
     }
 }
 
 /// A sink for encoded bytes.
 ///
-/// Implemented for a caller-owned slice ([`SliceWriter`]), for `alloc::vec::Vec<u8>` and
-/// for `heapless::Vec`, so the same encoder serves a microcontroller with a static
-/// buffer and a head-end that grows one.
+/// Implemented for a caller-owned slice ([`SliceWriter`]) and for `alloc::vec::Vec<u8>`,
+/// so the same encoder serves a microcontroller with a static buffer and a head-end that
+/// grows one.
 pub trait Writer {
     /// Append `bytes`.
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()>;
@@ -481,19 +496,6 @@ impl Writer for alloc::vec::Vec<u8> {
     }
 }
 
-#[cfg(feature = "heapless")]
-impl<const N: usize> Writer for heapless::Vec<u8, N> {
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.extend_from_slice(bytes).map_err(|()| {
-            Error::new(ErrorKind::BufferTooSmall { needed: bytes.len() - (N - self.len()) }, self.len())
-        })
-    }
-
-    fn written(&self) -> usize {
-        self.len()
-    }
-}
-
 /// Something that can be written to a [`Writer`].
 pub trait Encode {
     /// Append the encoding of `self`.
@@ -608,6 +610,20 @@ mod tests {
         assert!(r.u16().is_err());
         assert_eq!(r.offset(), 0);
         assert_eq!(r.u8().unwrap(), 0xaa);
+
+        // A length whose bytes are missing, a value shorter than its length, and a nested
+        // decoder that leaves a byte.
+        for bytes in [&[0x82, 0x01][..], &[0x02, 0x01], &[0x85, 0, 0, 0, 0, 0]] {
+            let mut r = Reader::new(bytes);
+            assert!(r.length_prefixed().is_err());
+            assert_eq!(r.offset(), 0);
+        }
+        let mut r = Reader::new(&[0x82, 0x01]);
+        assert!(r.length().is_err());
+        assert_eq!(r.offset(), 0);
+        let mut r = Reader::new(&[1, 2]);
+        assert!(r.nested(2, |inner| inner.u8()).is_err());
+        assert_eq!(r.offset(), 0);
     }
 
     #[test]

@@ -9,8 +9,7 @@ use crate::axdr::Data;
 use crate::codec::{Decode, Encode, ErrorKind, Reader, Result, Writer};
 
 use super::descriptor::{
-    AttributeDescriptor, AttributeDescriptorWithSelection, LongInvokeId, MethodDescriptor, decode_optional,
-    encode_optional,
+    AttributeDescriptor, LongInvokeId, MethodDescriptor, SelectiveAccess, decode_optional, encode_optional,
 };
 use super::notify::OptionalDateTime;
 use super::result::{ActionResult, DataAccessResult, List};
@@ -34,9 +33,22 @@ pub enum AccessRequestSpecification<'a> {
     /// Invoke a method; the parameter is in the data list.
     Action(MethodDescriptor),
     /// Read part of an attribute.
-    GetWithSelection(AttributeDescriptorWithSelection<'a>),
-    /// Write part of an attribute.
-    SetWithSelection(AttributeDescriptorWithSelection<'a>),
+    ///
+    /// The selection is mandatory here, so no usage flag precedes it: unlike in
+    /// [`AttributeDescriptorWithSelection`](super::AttributeDescriptorWithSelection).
+    GetWithSelection {
+        /// Which attribute.
+        descriptor: AttributeDescriptor,
+        /// Which part of it.
+        access: SelectiveAccess<'a>,
+    },
+    /// Write part of an attribute; the value is in the data list.
+    SetWithSelection {
+        /// Which attribute.
+        descriptor: AttributeDescriptor,
+        /// Which part of it.
+        access: SelectiveAccess<'a>,
+    },
 }
 
 impl Encode for AccessRequestSpecification<'_> {
@@ -54,13 +66,15 @@ impl Encode for AccessRequestSpecification<'_> {
                 w.write_u8(3)?;
                 d.encode(w)
             }
-            Self::GetWithSelection(d) => {
+            Self::GetWithSelection { descriptor, access } => {
                 w.write_u8(4)?;
-                d.encode(w)
+                descriptor.encode(w)?;
+                access.encode(w)
             }
-            Self::SetWithSelection(d) => {
+            Self::SetWithSelection { descriptor, access } => {
                 w.write_u8(5)?;
-                d.encode(w)
+                descriptor.encode(w)?;
+                access.encode(w)
             }
         }
     }
@@ -72,8 +86,14 @@ impl<'a> Decode<'a> for AccessRequestSpecification<'a> {
             1 => Self::Get(AttributeDescriptor::decode(r)?),
             2 => Self::Set(AttributeDescriptor::decode(r)?),
             3 => Self::Action(MethodDescriptor::decode(r)?),
-            4 => Self::GetWithSelection(AttributeDescriptorWithSelection::decode(r)?),
-            5 => Self::SetWithSelection(AttributeDescriptorWithSelection::decode(r)?),
+            4 => Self::GetWithSelection {
+                descriptor: AttributeDescriptor::decode(r)?,
+                access: SelectiveAccess::decode(r)?,
+            },
+            5 => Self::SetWithSelection {
+                descriptor: AttributeDescriptor::decode(r)?,
+                access: SelectiveAccess::decode(r)?,
+            },
             other => return Err(r.err_back(ErrorKind::InvalidTag(other), 1)),
         })
     }
@@ -189,5 +209,32 @@ impl<'a> Decode<'a> for AccessResponse<'a> {
             data: List::decode(r)?,
             response_specification: List::decode(r)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::SliceWriter;
+    use crate::obis::Obis;
+
+    /// Written out by hand: choice, class 7, 1-0:99.1.0*255, attribute 2, selector 2, value.
+    #[test]
+    fn a_selection_has_no_usage_flag() {
+        for choice in [4u8, 5] {
+            let bytes = [choice, 0x00, 0x07, 0x01, 0x00, 0x63, 0x01, 0x00, 0xFF, 0x02, 0x02, 0x11, 0x05];
+            let descriptor = AttributeDescriptor::new(7, Obis::new(1, 0, 99, 1, 0, 255), 2);
+            let access = SelectiveAccess { selector: 2, parameters: Data::Unsigned(5) };
+            let spec = if choice == 4 {
+                AccessRequestSpecification::GetWithSelection { descriptor, access }
+            } else {
+                AccessRequestSpecification::SetWithSelection { descriptor, access }
+            };
+            let mut buf = [0u8; 16];
+            let mut w = SliceWriter::new(&mut buf);
+            spec.encode(&mut w).unwrap();
+            assert_eq!(w.as_slice(), bytes);
+            assert_eq!(AccessRequestSpecification::from_bytes(&bytes).unwrap(), spec);
+        }
     }
 }

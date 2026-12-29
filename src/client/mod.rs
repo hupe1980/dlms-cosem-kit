@@ -10,12 +10,23 @@
 
 #[cfg(feature = "std")]
 mod driver;
+mod items;
 mod notify;
+#[cfg(feature = "std")]
+mod profile;
 mod session;
 
+#[cfg(all(feature = "std", feature = "suite0"))]
+pub use driver::read_invocation_counter;
 #[cfg(feature = "std")]
-pub use driver::{Client, ClientError, Transport};
-pub use notify::{NotificationListener, PushKeyLookup, ReceivedNotification, SingleMeterKeys};
+pub use driver::{ActionOutcome, Client, ClientError, Transport};
+pub use items::{PushItem, PushItems};
+pub use notify::{
+    Notification, NotificationListener, PushKeyLookup, PushLink, ReceivedNotification, SingleMeterKeys,
+    Unverified,
+};
+#[cfg(feature = "std")]
+pub use profile::{Profile, ProfileRange, ProfileRow};
 pub use session::{
     AccessItem, AssociationStep, BlockCollector, BlockSender, ClientConfig, ClientSession, GbtAck, Response,
     SessionState,

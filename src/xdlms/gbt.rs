@@ -5,27 +5,22 @@
 //! Green Book edition 9 with an explicit window, a streaming sub-procedure and a retry
 //! sub-procedure; this is that version.
 //!
-//! The block control byte packs three things: the last-block flag, the streaming flag,
-//! and a six-bit window size. A window of zero is not "no window" — it is the value a
-//! sender uses when it is not streaming, and treating it as a window of one is how a
-//! streaming peer ends up waiting forever for an acknowledgement that is not coming.
+//! The block control byte holds the last-block flag, the streaming flag and a six-bit window.
+//! A window of zero is read as one.
 //!
-//! # How the window and streaming fields are read — derived
+//! # How the window and the streaming bit are read
 //!
-//! The Green Book excerpt on disk does not print the GBT clauses, so this reading rests on
-//! the crate's reading of the Ed 9 procedure and on one second implementation (Gurux,
-//! which writes its own window setting into every block it emits, acknowledgements
-//! included). It is labelled derived for that reason:
+//! This reading is derived from the procedure and one other implementation (Gurux):
 //!
-//! * the **window** field announces the *sender's own receive window* — how many blocks
-//!   it can take before it must acknowledge;
-//! * the **streaming** bit says *more blocks of this window follow without an
-//!   acknowledgement*. The block that clears it — or carries the last-block flag — is the
-//!   one the receiver answers.
+//! * the **window** is the sender's own receive window: how many blocks it can take before it
+//!   must acknowledge;
+//! * the **streaming** bit says that more blocks of this window follow. The block that clears
+//!   it, or carries the last-block flag, is the one the receiver answers.
 //!
-//! The second rule is chosen because it cannot deadlock whichever way a peer reads the
-//! first: a receiver acknowledges on the block the sender marks, and also when its own
-//! window fills, so a sender that ignores the bit cannot overrun it either.
+//! A receiver acknowledges on the block the sender marks, and also when its own window
+//! fills, so a sender that ignores the bit cannot overrun it either.
+//!
+//! A block with no data is an acknowledgement ([`GeneralBlockTransfer::is_acknowledgement`]).
 
 use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, SliceWriter, Writer};
 
@@ -59,7 +54,7 @@ impl BlockControl {
         self.0 & 0x40 != 0
     }
 
-    /// How many blocks the sender will send before it expects an acknowledgement.
+    /// How many blocks the sender of this block can *receive* before it must acknowledge.
     #[must_use]
     pub const fn window(self) -> u8 {
         self.0 & 0x3F
@@ -90,6 +85,15 @@ impl GeneralBlockTransfer<'_> {
             block_data: &[],
         }
     }
+
+    /// True when this block only acknowledges, because it carries no data.
+    ///
+    /// The last-block flag does not matter: some peers set it on an acknowledgement, and
+    /// no APDU is empty.
+    #[must_use]
+    pub const fn is_acknowledgement(&self) -> bool {
+        self.block_data.is_empty()
+    }
 }
 
 impl Encode for GeneralBlockTransfer<'_> {
@@ -115,6 +119,12 @@ impl<'a> Decode<'a> for GeneralBlockTransfer<'a> {
 /// The largest window a sender will use, which is what the six-bit field can carry.
 pub const GBT_WINDOW_MAX: u8 = 0x3F;
 
+/// How many acknowledgements in a row may name the same block before a transfer fails.
+///
+/// GBT has no timer, so a peer that keeps asking for the same block would otherwise hold
+/// the transfer open for ever.
+pub const GBT_MAX_STALLED_ROUNDS: u8 = 8;
+
 /// The state of sending one APDU as GBT blocks, independent of where the APDU lives.
 ///
 /// An engine cannot hold a [`GbtSender`] across calls, because the sender borrows the
@@ -134,6 +144,8 @@ pub struct GbtSendCursor {
     send_window: u8,
     /// The window announced in our blocks: how many we can take.
     own_window: u8,
+    /// Acknowledgements since the last one that moved forward.
+    stalled: u8,
 }
 
 impl GbtSendCursor {
@@ -143,37 +155,31 @@ impl GbtSendCursor {
     /// the only rate a peer that has said nothing is known to accept.
     ///
     /// # Errors
-    /// [`ErrorKind::InvalidLength`] when `fragment` is zero, which would never finish, or
-    /// when the APDU needs more blocks than a sixteen-bit number can name.
+    /// [`ErrorKind::InvalidLength`] when `len` is zero (an empty block is an
+    /// acknowledgement), when `fragment` is zero, or when the APDU needs more blocks than a
+    /// sixteen-bit number can name.
     pub fn new(len: usize, fragment: usize, own_window: u8) -> Result<Self> {
         let Some(fragment) = core::num::NonZeroUsize::new(fragment) else {
             return Err(Error::new(ErrorKind::InvalidLength, 0));
         };
-        if u16::try_from(len.div_ceil(fragment.get()).max(1)).is_err() {
+        if len == 0 || u16::try_from(len.div_ceil(fragment.get())).is_err() {
             return Err(Error::new(ErrorKind::InvalidLength, 0));
         }
         let own_window = own_window.clamp(1, GBT_WINDOW_MAX);
-        Ok(Self { len, block: 0, acked: 0, fragment, send_window: 1, own_window })
+        Ok(Self { len, block: 0, acked: 0, fragment, send_window: 1, own_window, stalled: 0 })
     }
 
-    /// How many bytes the APDU being sent has.
+    /// How many bytes the APDU being sent has. Never zero.
     #[must_use]
+    #[allow(clippy::len_without_is_empty, reason = "a cursor over nothing cannot be made")]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    /// True for an empty APDU, which is still sent as one (empty, last) block.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// How many blocks the whole APDU takes. An empty APDU is still one block: it has to
-    /// be sent for the peer to learn that it is the last one.
+    /// How many blocks the whole APDU takes.
     #[must_use]
     pub const fn blocks(&self) -> u16 {
-        let n = self.len.div_ceil(self.fragment.get());
-        if n == 0 { 1 } else { n as u16 }
+        self.len.div_ceil(self.fragment.get()) as u16
     }
 
     /// True once the last block has been emitted.
@@ -252,16 +258,22 @@ impl GbtSendCursor {
     ///
     /// # Errors
     /// [`ErrorKind::UnexpectedMessage`] when the peer acknowledges a block that was never
-    /// sent, or one below what it has already acknowledged. The second bound is what keeps
-    /// the retry finite: a peer that answers every window with a lower number than the
-    /// last would leave the sender resending the same run for ever.
+    /// sent, goes below what it has already acknowledged, or repeats the same block more
+    /// than [`GBT_MAX_STALLED_ROUNDS`] times. The transfer cannot continue then.
     pub fn acknowledge(&mut self, block_number_ack: u16, peer_window: u8) -> Result<()> {
         if block_number_ack > self.block || block_number_ack < self.acked {
             return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
         }
+        if block_number_ack == self.acked {
+            if self.stalled >= GBT_MAX_STALLED_ROUNDS {
+                return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+            }
+            self.stalled = self.stalled.saturating_add(1);
+        } else {
+            self.stalled = 0;
+        }
         self.acked = block_number_ack;
         self.block = block_number_ack;
-        // Zero is "not streaming": one block at a time.
         // The peer's window, never more than this end is configured to stream, and zero
         // ("not streaming") is one block at a time.
         self.set_send_window(peer_window.min(self.own_window));
@@ -271,10 +283,8 @@ impl GbtSendCursor {
 
 /// Splits an APDU into general block transfer blocks, and takes acknowledgements back.
 ///
-/// GBT is the *other* segmentation mechanism, and it is not a substitute for the
-/// service-specific one: block transfer cuts a **value** into APDUs, GBT cuts an
-/// **APDU** into blocks, and it does so for any service — including the ones that have
-/// no blocked form of their own, which is the whole reason it exists.
+/// Service block transfer cuts a **value** into APDUs. This cuts an **APDU** into blocks,
+/// whatever service it carries.
 ///
 /// This is [`GbtSendCursor`] borrowing its APDU, for callers that hold the bytes
 /// themselves. The engines store the cursor.
@@ -379,26 +389,20 @@ pub enum GbtAction {
 
 /// The state of reassembling one APDU from GBT blocks, independent of where it lands.
 ///
-/// Out-of-order and duplicate blocks are answered rather than refused, because that is
-/// what the retry sub-procedure is made of. A block ahead of the run is **not** stored:
-/// acknowledging the last one received in order is how the receiver tells the sender
-/// where to resume.
+/// A duplicate, or a block from beyond a gap, is discarded. The end of its window is still
+/// acknowledged, with the last block received in order: that is how the sender learns where
+/// to resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GbtRecvCursor {
     len: usize,
     /// The highest block received in order. Blocks count from one.
     received: u16,
-    /// How many in-order blocks have arrived since the last acknowledgement.
+    /// How many blocks have arrived since the last acknowledgement, discarded ones included.
     since_ack: u8,
     own_window: u8,
     complete: bool,
-    /// An acknowledgement asking the sender to resume after `received` has gone out and
-    /// nothing in order has arrived since.
-    ///
-    /// The rest of a window that broke keeps arriving after the gap; answering each of
-    /// those blocks with the same retry request makes the sender rewind once per block,
-    /// and the lost block crosses the link once per request.
-    retry_requested: bool,
+    /// Acknowledgements since the last block received in order.
+    stalled: u8,
 }
 
 impl GbtRecvCursor {
@@ -412,55 +416,55 @@ impl GbtRecvCursor {
         } else {
             own_window
         };
-        Self { len: 0, received: 0, since_ack: 0, own_window, complete: false, retry_requested: false }
+        Self { len: 0, received: 0, since_ack: 0, own_window, complete: false, stalled: 0 }
     }
 
     /// Take one block into `buf`.
     ///
-    /// `buf` must be the same buffer on every call of one transfer.
+    /// `buf` must be the same buffer on every call of one transfer. After
+    /// [`GbtAction::Complete`], block one starts the next APDU; any other block is a
+    /// repetition and is acknowledged again.
     ///
     /// # Errors
     /// [`ErrorKind::BufferTooSmall`] when the APDU does not fit, before anything is
-    /// copied.
+    /// copied. [`ErrorKind::UnexpectedMessage`] when `block` is an acknowledgement, or when
+    /// [`GBT_MAX_STALLED_ROUNDS`] acknowledgements brought no new block.
     pub fn push(&mut self, buf: &mut [u8], block: &GeneralBlockTransfer<'_>) -> Result<GbtAction> {
-        if self.complete {
-            // The previous APDU was taken; this is the start of the next one.
+        if block.is_acknowledgement() {
+            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+        }
+        if self.complete && block.block_number == 1 {
             self.reset();
         }
-        let expected = self.received.saturating_add(1);
-        if block.block_number != expected {
-            // A duplicate the sender resent, or one from beyond a gap: say where the run
-            // actually reaches and let the sender rewind to it — once. A retry request
-            // already outstanding covers every other block of the broken window.
-            if self.retry_requested {
-                return Ok(GbtAction::Await);
+        let last = block.control.last_block();
+        // `checked_add`, so a repeated block 65535 is not taken for the one after it.
+        if !self.complete && self.received.checked_add(1) == Some(block.block_number) {
+            let at = self.len;
+            let end = at.saturating_add(block.block_data.len());
+            let capacity = buf.len();
+            let slot = buf.get_mut(at..end).ok_or_else(|| {
+                Error::new(ErrorKind::BufferTooSmall { needed: end.saturating_sub(capacity) }, at)
+            })?;
+            slot.copy_from_slice(block.block_data);
+            self.len = end;
+            self.received = block.block_number;
+            self.stalled = 0;
+            if last {
+                self.complete = true;
+                self.since_ack = 0;
+                return Ok(GbtAction::Complete);
             }
-            self.retry_requested = true;
-            self.since_ack = 0;
-            return Ok(GbtAction::Acknowledge);
         }
-        self.retry_requested = false;
-        let at = self.len;
-        let end = at.saturating_add(block.block_data.len());
-        let capacity = buf.len();
-        let slot = buf.get_mut(at..end).ok_or_else(|| {
-            Error::new(ErrorKind::BufferTooSmall { needed: end.saturating_sub(capacity) }, at)
-        })?;
-        slot.copy_from_slice(block.block_data);
-        self.len = end;
-        self.received = block.block_number;
         self.since_ack = self.since_ack.saturating_add(1);
-
-        if block.control.last_block() {
-            self.complete = true;
-            self.since_ack = 0;
-            return Ok(GbtAction::Complete);
+        if block.control.streaming() && !last && self.since_ack < self.own_window {
+            return Ok(GbtAction::Await);
         }
-        if !block.control.streaming() || self.since_ack >= self.own_window {
-            self.since_ack = 0;
-            return Ok(GbtAction::Acknowledge);
+        self.since_ack = 0;
+        if self.stalled >= GBT_MAX_STALLED_ROUNDS {
+            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
         }
-        Ok(GbtAction::Await)
+        self.stalled = self.stalled.saturating_add(1);
+        Ok(GbtAction::Acknowledge)
     }
 
     /// The block number to acknowledge: the highest received in order.
@@ -509,7 +513,7 @@ impl GbtRecvCursor {
         self.received = 0;
         self.since_ack = 0;
         self.complete = false;
-        self.retry_requested = false;
+        self.stalled = 0;
     }
 }
 
@@ -733,9 +737,9 @@ mod tests {
         assert_eq!(receiver.push(&block(3, false, &[9, 9])).unwrap(), GbtAction::Acknowledge);
         assert_eq!(receiver.acknowledged(), 1, "the run still only reaches block one");
         assert_eq!(receiver.len(), 2, "and nothing from beyond the gap was kept");
-        // A duplicate of what is already held changes nothing either — and asks for no
-        // second retry, because one is already outstanding.
-        assert_eq!(receiver.push(&block(1, false, &[1, 2])).unwrap(), GbtAction::Await);
+        // A duplicate of what is already held changes nothing either. It ends a window, so
+        // it is acknowledged: the first acknowledgement may have been lost.
+        assert_eq!(receiver.push(&block(1, false, &[1, 2])).unwrap(), GbtAction::Acknowledge);
         assert_eq!(receiver.len(), 2);
         // The retry closes the gap.
         assert_eq!(receiver.push(&block(2, false, &[3, 4])).unwrap(), GbtAction::Acknowledge);
@@ -766,7 +770,7 @@ mod tests {
         }
     }
 
-    /// 001-large-transfers-driver/SR-003: a duplicated block is answered, never stored twice.
+    /// A duplicated block is answered, never stored twice.
     #[test]
     fn a_duplicated_block_is_stored_once() {
         let mut buf = [0u8; 16];
@@ -778,7 +782,7 @@ mod tests {
         assert_eq!(&buf[..rx.len()], [1, 2, 3, 4, 5]);
     }
 
-    /// 001-large-transfers-driver/SR-002: a peer window is clamped to ours, and zero means
+    /// A peer window is clamped to ours, and zero means
     /// one block at a time.
     #[test]
     fn a_peer_window_is_clamped_and_zero_means_one() {
@@ -814,7 +818,7 @@ mod tests {
         assert_eq!(flags, [true, true, false]);
     }
 
-    /// 001-large-transfers-driver/SR-001: a block that would overflow is refused before it
+    /// A block that would overflow is refused before it
     /// is copied, and nothing already gathered moves.
     #[test]
     fn an_overflowing_block_is_refused_before_copying() {
@@ -833,5 +837,93 @@ mod tests {
         let mut rx = GbtRecvCursor::new(2);
         assert_eq!(rx.push(&mut buf, &blk(1, false, true, &[1])).unwrap(), GbtAction::Await);
         assert_eq!(rx.push(&mut buf, &blk(2, false, true, &[2])).unwrap(), GbtAction::Acknowledge);
+    }
+
+    /// Two acknowledgements as other stacks send them, one with the last-block flag set.
+    #[test]
+    fn an_empty_block_is_an_acknowledgement_whatever_its_flags() {
+        for control in [0x01u8, 0x81] {
+            let block = GeneralBlockTransfer::from_bytes(&[control, 0x00, 0x02, 0x00, 0x01, 0x00])
+                .map(|b| (b.is_acknowledgement(), b.block_number_ack));
+            assert_eq!(block, Ok((true, 1)));
+        }
+        let data = GeneralBlockTransfer::from_bytes(&[0x81, 0, 1, 0, 0, 1, 0xC4]).unwrap();
+        assert!(!data.is_acknowledgement());
+
+        let mut buf = [0u8; 4];
+        let ack = GeneralBlockTransfer::ack(0, 1);
+        assert_eq!(
+            GbtRecvCursor::new(1).push(&mut buf, &ack).unwrap_err().kind,
+            ErrorKind::UnexpectedMessage
+        );
+        assert_eq!(GbtSendCursor::new(0, 10, 1).unwrap_err().kind, ErrorKind::InvalidLength);
+    }
+
+    /// Lose the resent block as well: each window that ends must be answered, or both ends
+    /// wait for the other.
+    #[test]
+    fn a_block_lost_twice_is_asked_for_again() {
+        let apdu: alloc::vec::Vec<u8> = (0..60u8).collect();
+        let mut tx = GbtSendCursor::new(apdu.len(), 10, 3).unwrap();
+        tx.set_send_window(3);
+        let mut buf = [0u8; 64];
+        let mut rx = GbtRecvCursor::new(3);
+        let mut out = [0u8; 32];
+        let mut losses = 2;
+        for _round in 0..6 {
+            let mut answered = 0;
+            while let Some(n) = tx.next_block(&apdu, 0, &mut out).unwrap() {
+                let block = GeneralBlockTransfer::from_bytes(&out[..n]).unwrap();
+                if block.block_number == 2 && losses > 0 {
+                    losses -= 1;
+                    continue;
+                }
+                if rx.push(&mut buf, &block).unwrap() != GbtAction::Await {
+                    answered += 1;
+                }
+            }
+            assert_eq!(answered, 1, "one answer to each window");
+            tx.acknowledge(rx.acknowledged(), 3).unwrap();
+            if tx.is_done() {
+                break;
+            }
+        }
+        assert!(rx.is_complete());
+        assert_eq!(&buf[..rx.len()], &apdu[..]);
+    }
+
+    #[test]
+    fn a_repeated_last_block_is_acknowledged_again() {
+        let mut buf = [0u8; 8];
+        let mut rx = GbtRecvCursor::new(4);
+        rx.push(&mut buf, &blk(1, false, false, &[1])).unwrap();
+        assert_eq!(rx.push(&mut buf, &blk(2, true, false, &[2])).unwrap(), GbtAction::Complete);
+        assert_eq!(rx.push(&mut buf, &blk(2, true, false, &[2])).unwrap(), GbtAction::Acknowledge);
+        assert_eq!((rx.acknowledged(), rx.len(), rx.is_complete()), (2, 2, true));
+        // Block one is the next APDU.
+        assert_eq!(rx.push(&mut buf, &blk(1, true, false, &[9])).unwrap(), GbtAction::Complete);
+        assert_eq!(&buf[..rx.len()], [9]);
+    }
+
+    #[test]
+    fn a_transfer_without_progress_ends() {
+        let apdu = [0u8; 40];
+        let mut out = [0u8; 32];
+        let mut tx = GbtSendCursor::new(apdu.len(), 10, 1).unwrap();
+        for _ in 0..GBT_MAX_STALLED_ROUNDS {
+            tx.next_block(&apdu, 0, &mut out).unwrap().unwrap();
+            tx.acknowledge(0, 1).unwrap();
+        }
+        assert_eq!(tx.acknowledge(0, 1).unwrap_err().kind, ErrorKind::UnexpectedMessage);
+
+        let mut buf = [0u8; 8];
+        let mut rx = GbtRecvCursor::new(1);
+        for _ in 0..GBT_MAX_STALLED_ROUNDS {
+            assert_eq!(rx.push(&mut buf, &blk(5, false, false, &[0])).unwrap(), GbtAction::Acknowledge);
+        }
+        assert_eq!(
+            rx.push(&mut buf, &blk(5, false, false, &[0])).unwrap_err().kind,
+            ErrorKind::UnexpectedMessage
+        );
     }
 }

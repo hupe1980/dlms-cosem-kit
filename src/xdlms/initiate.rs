@@ -1,5 +1,7 @@
 //! The xDLMS association negotiation, carried inside the ACSE user information.
 
+use core::fmt;
+
 use crate::codec::{Decode, Encode, ErrorKind, Reader, Result, Writer};
 
 use super::conformance::Conformance;
@@ -28,7 +30,9 @@ impl<'a> Decode<'a> for Octets<'a> {
 }
 
 /// What the client proposes when the association is established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Debug` does not print the dedicated key.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct InitiateRequest<'a> {
     /// A key for this association only, carried encrypted inside the ciphered
     /// InitiateRequest. Present only in a ciphered application context.
@@ -41,8 +45,35 @@ pub struct InitiateRequest<'a> {
     pub proposed_dlms_version: u8,
     /// The services the client can perform.
     pub proposed_conformance: Conformance,
-    /// The largest APDU the client will accept.
+    /// The largest APDU the client will accept; zero means unlimited.
     pub client_max_receive_pdu_size: u16,
+}
+
+impl fmt::Debug for InitiateRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitiateRequest")
+            .field("dedicated_key", &self.dedicated_key.map(|_| "[REDACTED]"))
+            .field("response_allowed", &self.response_allowed)
+            .field("proposed_quality_of_service", &self.proposed_quality_of_service)
+            .field("proposed_dlms_version", &self.proposed_dlms_version)
+            .field("proposed_conformance", &self.proposed_conformance)
+            .field("client_max_receive_pdu_size", &self.client_max_receive_pdu_size)
+            .finish()
+    }
+}
+
+impl InitiateRequest<'_> {
+    /// The longest response APDU the client accepts. `None` means no limit, which is what a
+    /// size of zero says.
+    #[must_use]
+    pub const fn max_response_len(&self) -> Option<usize> {
+        pdu_limit(self.client_max_receive_pdu_size)
+    }
+}
+
+/// A PDU size of zero means unlimited.
+const fn pdu_limit(size: u16) -> Option<usize> {
+    if size == 0 { None } else { Some(size as usize) }
 }
 
 impl Default for InitiateRequest<'_> {
@@ -106,8 +137,8 @@ pub struct InitiateResponse {
     pub negotiated_dlms_version: u8,
     /// The services both sides can perform — the intersection.
     pub negotiated_conformance: Conformance,
-    /// The largest APDU the server will accept. Every buffer this crate sizes for the
-    /// association comes from here.
+    /// The largest APDU the server will accept; zero means unlimited. See
+    /// [`InitiateResponse::max_request_len`].
     pub server_max_receive_pdu_size: u16,
     /// [`VAA_NAME_LN`] for a logical-name association.
     pub vaa_name: u16,
@@ -155,6 +186,13 @@ impl<'a> Decode<'a> for InitiateResponse {
 }
 
 impl InitiateResponse {
+    /// The longest request APDU the server accepts. `None` means no limit, which is what a
+    /// size of zero says.
+    #[must_use]
+    pub const fn max_request_len(&self) -> Option<usize> {
+        pdu_limit(self.server_max_receive_pdu_size)
+    }
+
     /// Fail unless the negotiated version is one this crate speaks.
     pub fn check_version(&self) -> Result<()> {
         if self.negotiated_dlms_version == DLMS_VERSION {
@@ -222,5 +260,21 @@ mod tests {
         );
         assert_eq!(InitiateResponse::from_bytes(w.as_slice()).unwrap(), resp);
         assert!(resp.check_version().is_ok());
+    }
+
+    #[test]
+    fn a_pdu_size_of_zero_is_no_limit() {
+        let resp = InitiateResponse { server_max_receive_pdu_size: 0, ..Default::default() };
+        assert_eq!(resp.max_request_len(), None);
+        let req = InitiateRequest { client_max_receive_pdu_size: 0, ..Default::default() };
+        assert_eq!(req.max_response_len(), None);
+        assert_eq!(InitiateRequest::default().max_response_len(), Some(1024));
+    }
+
+    #[test]
+    fn a_dedicated_key_is_not_printed() {
+        let req = InitiateRequest { dedicated_key: Some(&[0xAB; 16]), ..Default::default() };
+        let printed = alloc::format!("{req:?}");
+        assert!(printed.contains("REDACTED") && !printed.contains("171"), "{printed}");
     }
 }

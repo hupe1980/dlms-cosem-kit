@@ -1,11 +1,8 @@
 #![no_main]
 //! The client's response path, driven by a hostile meter.
 //!
-//! The session is associated first — against this crate's own server, so the fuzzer
-//! spends its time past the handshake — and then sees message after message from the
-//! attacker: general-block-transfer blocks in any order, acknowledgements of nothing,
-//! responses to requests never made. It must answer or refuse each without aborting, and
-//! a GBT reassembly may never grow past the one buffer it was given.
+//! The session is associated with this crate's own server first. Then it sees blocks in any order,
+//! acknowledgements of nothing and responses to requests never made.
 
 use dlms_cosem_kit::client::{AssociationStep, ClientConfig, ClientSession};
 use dlms_cosem_kit::security::{FixedRandom, KeyRing, RustCryptoProvider};
@@ -17,7 +14,14 @@ use libfuzzer_sys::fuzz_target;
 struct Empty;
 
 impl ObjectStore for Empty {
-    fn get_attribute(&self, _: u16, _: Obis, _: i8, _: Option<SelectiveAccess<'_>>, _: &mut dyn Writer) -> StoreResult<()> {
+    fn get_attribute(
+        &self,
+        _: u16,
+        _: Obis,
+        _: i8,
+        _: Option<SelectiveAccess<'_>>,
+        _: &mut dyn Writer,
+    ) -> StoreResult<()> {
         Err(DataAccessResult::ObjectUndefined)
     }
     fn attribute_access(&self, _: u16, _: Obis, _: i8) -> AttributeAccess {
@@ -29,10 +33,17 @@ impl ObjectStore for Empty {
 }
 
 fuzz_target!(|bytes: &[u8]| {
-    let mut client: ClientSession<RustCryptoProvider<FixedRandom>> =
-        ClientSession::new(ClientConfig::default(), RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(1)));
-    let mut server: Server<Empty, RustCryptoProvider<FixedRandom>> =
-        Server::new(ServerConfig::default(), Empty, RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(2)));
+    let mut client: ClientSession<RustCryptoProvider<FixedRandom>> = ClientSession::new(
+        ClientConfig::default(),
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(1), 0),
+    )
+    .unwrap();
+    let mut server: Server<Empty, RustCryptoProvider<FixedRandom>> = Server::new(
+        ServerConfig::default(),
+        Empty,
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(2), 0),
+    )
+    .unwrap();
     let mut a = [0u8; 1024];
     let mut b = [0u8; 1024];
     let Ok(n) = client.associate_request(&mut a) else { return };

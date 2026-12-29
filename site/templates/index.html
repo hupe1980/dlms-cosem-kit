@@ -1,5 +1,19 @@
 {% extends "base.html" %}
 
+{% block structured_data %}
+{{ super() }}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {% for f in config.extra.faq %}{ "@type": "Question", "name": {{ f.q | json_encode | safe }}, "acceptedAnswer": { "@type": "Answer", "text": {{ f.a | json_encode | safe }} } }{% if not loop.last %},{% endif %}
+    {% endfor %}
+  ]
+}
+</script>
+{% endblock %}
+
 {% block content %}
 <div class="wrap">
   <section class="hero">
@@ -15,19 +29,26 @@
   <div class="split">
     <div>
       <h2 id="read">Read a meter</h2>
-      <p>Read a scaled register or provide storage for a profile buffer. The client handles block transfer.</p>
+      <p>A register with its unit, and a load profile with times, in one call each.</p>
 {{ load_data(path="includes/snippet-read.md", format="plain") | markdown | safe }}
     </div>
     <div>
       <h2 id="push">Receive a protected push</h2>
-      <p>Configure the expected sender, keys and protection policy before passing a notification to the listener.</p>
+      <p>Find the messages in the raw bytes, check and decrypt them, and get named values.</p>
 {{ load_data(path="includes/snippet-push.md", format="plain") | markdown | safe }}
     </div>
   </div>
   <div class="grid">
-    <a class="card card-link" href="{{ get_url(path='@/docs/services.md') }}"><h3>Profile reads</h3><p>Clock and entry selectors, response budgets and compressed rows.</p></a>
+    <a class="card card-link" href="{{ get_url(path='@/docs/services.md') }}"><h3>Services</h3><p>Reading, writing, lists and long values.</p></a>
     <a class="card card-link" href="{{ get_url(path='@/docs/embedded.md') }}"><h3>Embedded builds</h3><p>Caller-owned buffers and optional allocation for <code>no_std</code> targets.</p></a>
-    <a class="card card-link" href="{{ get_url(path='@/docs/status.md') }}"><h3>Protocol support</h3><p>Supported services, security mechanisms and interoperability limits.</p></a>
+    <a class="card card-link" href="{{ get_url(path='@/docs/status.md') }}"><h3>Support</h3><p>What works, what tests show, and the limits.</p></a>
   </div>
+  <section>
+    <h2 id="questions">Questions</h2>
+    {% for f in config.extra.faq %}
+    <h3>{{ f.q }}</h3>
+    <p>{{ f.a }}</p>
+    {% endfor %}
+  </section>
 </div>
 {% endblock %}

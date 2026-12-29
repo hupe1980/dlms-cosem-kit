@@ -219,22 +219,6 @@ impl ApduTag {
         };
         Self::from_u8(out)
     }
-
-    /// True when this tag carries a service that expects a response.
-    #[must_use]
-    pub const fn is_request(self) -> bool {
-        matches!(
-            self,
-            Self::GetRequest
-                | Self::SetRequest
-                | Self::ActionRequest
-                | Self::AccessRequest
-                | Self::ReadRequest
-                | Self::WriteRequest
-                | Self::Aarq
-                | Self::ReleaseRequest
-        )
-    }
 }
 
 #[cfg(test)]

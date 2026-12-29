@@ -7,6 +7,86 @@ one**.
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html
 
+## [0.5.0] — 2026-12-29
+
+A full audit against the standard, other implementations and captures from real meters. Many
+fixes change behaviour, and the security configuration and the client calls are new.
+
+### Fixed: security
+
+- **Several servers of one meter used the same invocation counters under one key.** Each `Server`
+  and `PushSender` counted for itself. The counter now lives in the provider, and they share it.
+- A client that connected under another title made the server forget the counters of the one
+  before, so recorded messages were accepted again. The server now remembers eight clients.
+- An access right that demands protection was checked for some services only, and list and ACCESS
+  requests passed it. One check now covers every service.
+- A client under the server's own title, or a server that echoes the client's challenge, is refused.
+- A dedicated key was taken from the configuration and used again for each association. The client
+  now makes a new one each time.
+- An operation could run although the reply could not be protected or sent. That is now checked first.
+- `general-ciphering` was opened with a guessed construction. It is refused.
+- Buffers that held a decrypted request or a new dedicated key are cleared when they are dropped.
+- A small compact array, or a very long P1 line, could cost seconds of work.
+
+### Fixed: interoperability
+
+- **Pushes of Landis+Gyr, Iskraemeco and Kaifa meters were not read**: messages cut over HDLC UI
+  frames, blocks that start at the first frame only, and a time with a type tag.
+- HDLC: windows larger than one, lost and repeated frames, a busy peer, and segmented replies.
+- LLS: a meter that accepts a password without naming the mechanism in its answer.
+- ACCESS: the bits of the long invoke id, and the form of a selected read or write.
+- General block transfer: a lost block, a repeated request and the acknowledgement of a request.
+- A late reply was taken as the answer to the next request.
+- Units 20 and 50 (kg and kg/s) and several class numbers.
+- P1: gas readings of DSMR 2 and 3.
+- Profiles: rows without a time, differences that are narrower than the column, compact arrays.
+
+### Added
+
+- `Client::read_register`, `read_profile`, `set_list`, `action_list`, `access`, `on_notification`.
+- `read_invocation_counter`: ask a meter through the public client.
+- `PushLink`: whole pushes from the raw bytes of an HDLC, M-Bus or wrapper link.
+- `Notification::items` and `items_as`: the values of a push with their names.
+- `NotificationListener::open_unverified`, for owners without the authentication key.
+- `transport::mbus`, `Server::peers`, `resume_peer`, `forget_peer`.
+
+### Changed (breaking)
+
+| Before | Now |
+|---|---|
+| `RustCryptoProvider::new(keys)` | `::new(keys, (), last_counter)` |
+| `RustCryptoProvider::with_rng(keys, rng)` | `::new(keys, rng, last_counter)` |
+| `RustCryptoProvider::os(keys)` | `::os(keys, last_counter)` |
+| `ClientConfig`, `ServerConfig`: `mechanism`, `password` | `authentication: Authentication::{None, low(b"…")?, HighGmac}` |
+| `ClientConfig`: `client_sap`, `challenge_len`, `invocation_counter` | removed; the counter is in the provider |
+| `set_invocation_counter(n)` | `provider.advance_counter_to(n + 1)?` |
+| `Server::invocation_counter()` | `provider.last_counter()` |
+| `Server::replay_owner`, `peer_invocation_counter`, `resume_replay_window` | `peers()`, `resume_peer` |
+| `Server::new`, `ClientSession::new`, `PushSender::new` | return `Result`; a configuration that cannot work is an error |
+| `PushSender::new(provider, title, policy, counter)` | `PushSender::new(provider, title, policy)?` |
+| `KeyRing::set_dedicated` | removed; `SecurityPolicy::with_dedicated(true)` is enough |
+| `ServerState::Closed` | `ServerState::Idle` |
+| `NotificationListener::handle(frame, …)` | `PushLink::next_apdu`, then `open(apdu, sender, buf)` |
+| `Client::read_scaled` | `Client::read_register` |
+| `ProfileBuffer::new(&value)?.for_each_cell(columns, …)` | `ProfileBuffer::new(&value, columns, period)?`, then `rows()` or `for_each_row` |
+| `hdlc::Address::client`, `server` | return `Result` |
+| `hdlc::Segmenter` | `Connection::send` and `next_frame` |
+| `p1::Line::as_scaled`, `as_timestamp`, `as_str`, `as_u64` | `scaled(n)`, `timestamp(n)`, `value(n)`, `integer(n)`; `n` counts from 0 |
+| `TelegramReader::next_telegram`, `Framer::next_frame` | return `Found`, not a `Result` |
+| `HdlcTransport::connect(stream, …)` | `connect(addr, client, server)`, or `over(stream, …)` and `open()` |
+| `HdlcTransport::connect_with`, `stream_mut` | `with_parameters`, `into_inner` |
+| `WrapperTransport::over`, `set_timeout` | no longer return a `Result` |
+| `Response` | new `Stale` and `Notification`: receive again |
+| `Response::ActionResult::value` | `Option<Result<Data, DataAccessResult>>` |
+| `ClientError` | new `NotOffered`, `RequestTooLarge`, `NoReturnValue` |
+| `Client::session_mut`, `ClientSession::peer_invocation_counter`, `Server::is_streaming` | removed |
+| `AttributeAccess::can_read`, `can_write`, `MethodAccess::can_invoke` | `contains(AttributeAccess::READ)` and so on |
+| `ApplicationContext::with_ciphering`, `CompactArray::from_parts`, `description_bytes`, `SecuritySuite::NONCE_LEN`, `hdlc::Control::is_supervisory` | removed |
+| Feature `heapless` | removed; implement `Writer` for your type |
+
+Your own `CryptoProvider` needs `next_counter`, `last_counter` and `advance_counter_to`.
+`InvocationCounter` does the work.
+
 ## [0.4.0] — 2026-11-30
 
 ### Added

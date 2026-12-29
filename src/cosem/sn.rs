@@ -4,19 +4,10 @@
 //! object, counted from that object's **base name** — which the meter publishes in its
 //! own `Association SN` object list, so neither end has to know it in advance.
 //!
-//! Half the mapping is a formula and half is a table:
-//!
-//! * **Attributes.** Attribute *n* of an object based at `x` is `x + (n − 1) × 8`. Two
-//!   independent sources state it, so it is computed here.
-//! * **Methods.** Each interface class states its own method offset. `Register` has three
-//!   attributes and puts `reset` at `x + 0x28` — not "after the attributes", and not any
-//!   function of the attribute count. Those tables are in the Blue Book, which this
-//!   project does not have.
-//!
-//! So [`ShortName::with_methods`] takes the offset as a value, and a class whose offset is
-//! unknown has no addressable methods. The parties who need it already have it: a meter
-//! knows its own, and a client reads base names off the meter. Invoking the wrong method
-//! is worse than invoking none.
+//! * **Attributes.** Attribute *n* of an object based at `x` is `x + (n − 1) × 8`.
+//! * **Methods.** Each interface class states its own offset in the Blue Book: `Register` has
+//!   `reset` at `x + 0x28`. No formula gives it, so [`ShortName::with_methods`] takes it, and
+//!   a class without one has no addressable methods.
 
 use crate::obis::Obis;
 

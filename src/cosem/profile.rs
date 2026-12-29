@@ -1,11 +1,11 @@
 //! Profile generic: selective access and typed rows.
 
 use super::SelectiveAccess;
-use crate::axdr::{Data, DateTime, Seq};
-use crate::codec::{Encode, Error, ErrorKind, Result, Writer};
+use crate::axdr::{CompactArray, Data, DateTime, Seq, SeqIter, TypeDesc};
+use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, Writer};
 use crate::obis::Obis;
 
-/// Which capture object a range selection is measured against.
+/// One column of a profile: which attribute of which object it captures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureObject {
     /// The class of the captured object.
@@ -29,6 +29,21 @@ impl CaptureObject {
     #[must_use]
     pub const fn clock() -> Self {
         Self::new(8, Obis::new(0, 0, 1, 0, 0, 255), 2, 0)
+    }
+
+    /// True for the time of a clock object, whatever its logical name.
+    #[must_use]
+    pub const fn is_clock_time(&self) -> bool {
+        self.class_id == 8 && self.attribute_index == 2
+    }
+
+    /// The entries of a `capture_objects` attribute, in column order.
+    ///
+    /// # Errors
+    /// When `attribute` is not an array. A malformed entry is an error item.
+    pub fn list<'a>(attribute: &Data<'a>) -> Result<impl ExactSizeIterator<Item = Result<Self>> + use<'a>> {
+        let entries = attribute.as_array().ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?;
+        Ok(entries.iter().map(|e| Self::from_data(&e?)))
     }
 
     /// Decode one `capture_object_definition` structure.
@@ -88,7 +103,7 @@ impl RangeDescriptor {
         // An empty array selects every captured column.
         w.write_bytes(&[0x01, 0x00])?;
         let n = w.written();
-        let parameters = Data::from_bytes_in(&buf[..n])?;
+        let parameters = Data::from_bytes(&buf[..n])?;
         Ok(SelectiveAccess { selector: 1, parameters })
     }
 }
@@ -126,165 +141,379 @@ impl EntryDescriptor {
         w.write_u8(0x12)?;
         w.write_u16(self.to_value)?;
         let n = w.written();
-        let parameters = Data::from_bytes_in(&buf[..n])?;
+        let parameters = Data::from_bytes(&buf[..n])?;
         Ok(SelectiveAccess { selector: 2, parameters })
     }
 }
 
-/// The most capture objects [`ProfileBuffer::for_each_cell`] can undo compression for.
-///
-/// The previous row is held in a fixed array so the decoder needs no allocator. No
-/// profile in the Blue Book comes close to this.
-pub const MAX_COLUMNS: usize = 32;
+/// How many columns [`ProfileBuffer::rows`] has room for. A profile with more needs
+/// [`ProfileBuffer::rows_with_capacity`].
+pub const DEFAULT_COLUMNS: usize = 32;
 
 /// Apply a delta to the previous value in the same column.
 ///
-/// The six delta types of Green Book edition 10 carry the *difference* from the previous
-/// row's value in the same column, which is what makes a load profile compress: a
-/// register that climbs by a few hundred each interval sends a byte or two instead of
-/// four. Expanding one therefore needs the neighbour it is relative to, and that is why
-/// it happens here rather than in [`Data`] — a `Data` that knew its neighbours would be
-/// a different type.
+/// The delta may be narrower than the value, and signed or unsigned whatever the value is.
+/// The sum wraps in the type of the value, where the meter's register wraps. `None` for a
+/// delta that is wider than the value, or a value that is no integer.
 ///
-/// Two rules keep this honest:
-///
-/// * **The delta's width decides the base type**, and the previous value must already be
-///   that type. A `delta-long-unsigned` after a `double-long-unsigned` is a column whose
-///   type changed mid-buffer, which is a meter fault or a misread row — either way, not
-///   something to paper over by widening silently.
-/// * **The arithmetic wraps in the base type**, because that is where the meter's own
-///   register wraps. An expansion that saturated would turn a register rollover into a
-///   plateau, which reads as a meter that stopped counting.
-///
-/// The signed delta types add signed differences; the unsigned ones add unsigned
-/// increments, which is what their names say and what makes them worth having — a
-/// quantity known not to decrease does not need a sign bit. That reading is derived
-/// rather than read from the normative text, whose relevant clause is not in the
-/// excerpts this crate was built from.
+/// Derived: the clause of the standard on deltas was not available.
 fn apply_delta(previous: Data<'_>, delta: Data<'_>) -> Option<Data<'static>> {
-    Some(match (previous, delta) {
-        (Data::Integer(base), Data::DeltaInteger(d)) => Data::Integer(base.wrapping_add(d)),
-        (Data::Long(base), Data::DeltaLong(d)) => Data::Long(base.wrapping_add(d)),
-        (Data::DoubleLong(base), Data::DeltaDoubleLong(d)) => Data::DoubleLong(base.wrapping_add(d)),
-        (Data::Unsigned(base), Data::DeltaUnsigned(d)) => Data::Unsigned(base.wrapping_add(d)),
-        (Data::LongUnsigned(base), Data::DeltaLongUnsigned(d)) => Data::LongUnsigned(base.wrapping_add(d)),
-        (Data::DoubleLongUnsigned(base), Data::DeltaDoubleLongUnsigned(d)) => {
-            Data::DoubleLongUnsigned(base.wrapping_add(d))
-        }
+    if delta.tag().fixed_len()? > previous.tag().fixed_len()? {
+        return None;
+    }
+    let d = delta.as_i64()?;
+    Some(match previous {
+        Data::Integer(v) => Data::Integer(v.wrapping_add(d as i8)),
+        Data::Long(v) => Data::Long(v.wrapping_add(d as i16)),
+        Data::DoubleLong(v) => Data::DoubleLong(v.wrapping_add(d as i32)),
+        Data::Long64(v) => Data::Long64(v.wrapping_add(d)),
+        Data::Unsigned(v) => Data::Unsigned(v.wrapping_add(d as u8)),
+        Data::LongUnsigned(v) => Data::LongUnsigned(v.wrapping_add(d as u16)),
+        Data::DoubleLongUnsigned(v) => Data::DoubleLongUnsigned(v.wrapping_add(d as u32)),
+        Data::Long64Unsigned(v) => Data::Long64Unsigned(v.wrapping_add(d as u64)),
         _ => return None,
     })
 }
 
-/// A decoded profile buffer, with the columns it was captured against.
+/// The columns of a profile: how many there are, and which one is the clock.
 ///
-/// Rows are iterated out of the borrowed buffer. Both of the compressions a profile
-/// buffer uses are undone here, because a caller that has to remember the previous row is
-/// a caller that will forget:
+/// Made from the capture objects, or from a plain count. A count names no clock, so the
+/// rows then have no time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Columns {
+    /// How many columns a complete row has.
+    pub count: usize,
+    /// The column that holds the capture time, counting from zero.
+    pub clock: Option<usize>,
+}
+
+impl Columns {
+    /// The columns a `capture_objects` attribute describes.
+    ///
+    /// # Errors
+    /// When the attribute is not an array of capture object definitions.
+    pub fn from_data(attribute: &Data<'_>) -> Result<Self> {
+        let mut columns = Self::from(0);
+        for object in CaptureObject::list(attribute)? {
+            columns.push(&object?);
+        }
+        Ok(columns)
+    }
+
+    fn push(&mut self, object: &CaptureObject) {
+        if self.clock.is_none() && object.is_clock_time() {
+            self.clock = Some(self.count);
+        }
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+impl From<usize> for Columns {
+    fn from(count: usize) -> Self {
+        Self { count, clock: None }
+    }
+}
+
+impl From<&[CaptureObject]> for Columns {
+    fn from(objects: &[CaptureObject]) -> Self {
+        let mut columns = Self::from(0);
+        for object in objects {
+            columns.push(object);
+        }
+        columns
+    }
+}
+
+impl<const N: usize> From<&[CaptureObject; N]> for Columns {
+    fn from(objects: &[CaptureObject; N]) -> Self {
+        Self::from(objects.as_slice())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<&alloc::vec::Vec<CaptureObject>> for Columns {
+    fn from(objects: &alloc::vec::Vec<CaptureObject>) -> Self {
+        Self::from(objects.as_slice())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Encoding<'a> {
+    Array(Seq<'a>),
+    /// The array, and the descriptions of the fields of one row, each a scalar.
+    Compact(CompactArray<'a>, &'a [u8]),
+}
+
+/// A profile buffer whose rows can be read as absolute values.
 ///
-/// * **Null-data compression** — a column that repeats the previous row's value is sent
-///   as `null-data`, or, for a run at the end of a row, left out by making the row
-///   shorter.
-/// * **Delta encoding** — a column sends the *difference* from the previous row
-///   `[GB Ed 10 changes]`, in one of the six delta types.
+/// Meters shorten a buffer in three ways, and all are undone here. A value equal to the one
+/// above it is sent as `null-data`, or left out at the end of a row. A value is sent as the
+/// difference from the one above it. The whole buffer is sent as a compact array.
 ///
-/// A caller that skipped either gets numbers rather than an error: zeroes where a
-/// reading repeated, and differences where readings were meant.
+/// A capture time that was left out is the time of the row above moved by the capture
+/// period. Without a period it is unknown, and the row says so.
+///
+/// ```
+/// use dlms_cosem_kit::axdr::Data;
+/// use dlms_cosem_kit::codec::Decode;
+/// use dlms_cosem_kit::cosem::{CaptureObject, ProfileBuffer};
+/// use dlms_cosem_kit::Obis;
+///
+/// // Two rows of a time and a register. The second leaves out its time.
+/// let bytes = [
+///     0x01, 0x02, //
+///     0x02, 0x02, 0x19, 0x07, 0xE9, 1, 15, 3, 12, 0, 0, 0, 0xFF, 0xC4, 0, 0x12, 0x00, 0x64, //
+///     0x02, 0x02, 0x00, 0x12, 0x00, 0x6E,
+/// ];
+/// let columns = [CaptureObject::clock(), CaptureObject::new(3, Obis::new(1, 0, 1, 8, 0, 255), 2, 0)];
+/// let buffer = Data::from_bytes(&bytes)?;
+/// let mut times = Vec::new();
+/// for row in ProfileBuffer::new(&buffer, &columns, Some(900))?.rows() {
+///     let row = row?;
+///     times.push((row.time.and_then(|t| t.to_unix_seconds()), row.cells()[1].as_u64()));
+/// }
+/// assert_eq!(times, [(Some(1_736_938_800), Some(100)), (Some(1_736_939_700), Some(110))]);
+/// # Ok::<(), dlms_cosem_kit::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileBuffer<'a> {
-    rows: Seq<'a>,
+    encoding: Encoding<'a>,
+    rows: usize,
+    columns: Columns,
+    /// Seconds from one row to the next.
+    step: Option<i64>,
 }
 
 impl<'a> ProfileBuffer<'a> {
-    /// Wrap the array a `buffer` attribute returned.
-    pub fn new(buffer: &Data<'a>) -> Result<Self> {
-        let rows = buffer.as_array().ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?;
-        Ok(Self { rows })
+    /// Wrap the value of a `buffer` attribute.
+    ///
+    /// `columns` are the capture objects, a [`Columns`], or a plain count. When the read
+    /// selected some columns only, give those. `capture_period` is the attribute of that
+    /// name, in seconds; `None` or zero when rows are not captured at a fixed interval.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidValue`] when `buffer` is no array and no compact array of
+    /// structures, or describes more columns than there are.
+    /// [`ErrorKind::Unsupported`] when a compact array has a column that is itself an array
+    /// or a structure. [`ErrorKind::WorkExceeded`] as for [`CompactArray::row_count`].
+    pub fn new(buffer: &Data<'a>, columns: impl Into<Columns>, capture_period: Option<u32>) -> Result<Self> {
+        let columns = columns.into();
+        let invalid = || Error::new(ErrorKind::InvalidValue, 0);
+        let (encoding, rows) = match *buffer {
+            Data::Array(rows) => (Encoding::Array(rows), rows.len()),
+            Data::CompactArray(c) => {
+                let TypeDesc::Structure { count, fields } = c.description()? else { return Err(invalid()) };
+                if count > columns.count {
+                    return Err(invalid());
+                }
+                let mut r = Reader::new(fields);
+                while !r.is_empty() {
+                    if !matches!(TypeDesc::parse(&mut r)?, TypeDesc::Scalar(_)) {
+                        return Err(Error::new(ErrorKind::Unsupported, 0));
+                    }
+                }
+                (Encoding::Compact(c, fields), c.row_count()?)
+            }
+            _ => return Err(invalid()),
+        };
+        let step = capture_period.filter(|p| *p != 0).map(i64::from);
+        Ok(Self { encoding, rows, columns, step })
+    }
+
+    /// Say that each row is older than the one before it: the profile's sort method is
+    /// `lifo`, or `largest` with the clock as sort object.
+    #[must_use]
+    pub fn newest_first(mut self) -> Self {
+        self.step = self.step.map(|s| s.saturating_abs().saturating_neg());
+        self
     }
 
     /// How many rows.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.rows.len()
+        self.rows
     }
 
     /// True when the buffer is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows == 0
     }
 
-    /// Iterate the rows as they arrived, without undoing compression.
-    pub fn raw_rows(&self) -> impl Iterator<Item = Result<Seq<'a>>> + 'a {
-        self.rows.iter().map(|row| {
-            row.and_then(|r| r.as_structure().ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0)))
-        })
+    /// The rows, for a profile of at most [`DEFAULT_COLUMNS`] columns.
+    #[must_use]
+    pub fn rows(&self) -> Rows<'a> {
+        self.rows_with_capacity()
     }
 
-    /// Visit every cell with its row and column, undoing null-data compression against
-    /// the previous row.
-    ///
-    /// `columns` is how many capture objects the profile has. Three compressions are
-    /// undone: a column whose value repeats the previous row is sent as `null-data`; a
-    /// run of repeated columns at the *end* of a row is sent by making the row shorter;
-    /// and a column may send a **delta** from the previous row rather than a value. The
-    /// visitor therefore sees exactly `columns` cells for every row, each an absolute
-    /// value — which is the point.
+    /// The rows, for a profile of at most `N` columns.
+    #[must_use]
+    pub fn rows_with_capacity<const N: usize>(&self) -> Rows<'a, N> {
+        let source = match self.encoding {
+            Encoding::Array(rows) => Source::Array(rows.iter()),
+            Encoding::Compact(c, fields) => Source::Compact { contents: c.contents_reader(), fields },
+        };
+        let row = ProfileRow { index: 0, time: None, cells: [Data::Null; N], columns: self.columns.count };
+        Rows { source, clock: self.columns.clock, step: self.step, row, next: 0, failed: false }
+    }
+
+    /// Visit each row without copying it, for a profile of at most [`DEFAULT_COLUMNS`]
+    /// columns.
     ///
     /// # Errors
-    /// An oversized row returns [`ErrorKind::InvalidValue`] before its first callback.
-    /// Earlier rows may already have been visited. Also fails when `columns` exceeds
-    /// [`MAX_COLUMNS`]; when a row is not a structure; when the
-    /// first row omits a value or sends a delta and so has nothing to be relative to; or
-    /// when a delta's base type does not match the value it follows.
-    pub fn for_each_cell(
-        &self,
-        columns: usize,
-        mut f: impl FnMut(usize, usize, Data<'a>) -> Result<()>,
-    ) -> Result<()> {
-        // The previous row's values. Stored as `Data` because it borrows the same
-        // buffer the rows do and copying it costs nothing.
-        let mut previous: [Option<Data<'a>>; MAX_COLUMNS] = [None; MAX_COLUMNS];
-        if columns > previous.len() {
-            return Err(Error::new(ErrorKind::Unsupported, 0));
-        }
-        for (row_index, row) in self.raw_rows().enumerate() {
-            let row = row?;
-            if row.len() > columns {
-                return Err(Error::new(ErrorKind::InvalidValue, 0));
-            }
-            for (col, cell) in row.iter().enumerate() {
-                let cell = cell?;
-                // `col < columns <= previous.len()` holds, but saying so with `get_mut`
-                // is what keeps the bound out of the generated code as a panic path
-                // rather than in it.
-                let slot = previous.get_mut(col).ok_or_else(|| Error::new(ErrorKind::Unsupported, 0))?;
-                let value = if matches!(cell, Data::Null) {
-                    // Repeat: this column is unchanged from the previous row.
-                    slot.ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?
-                } else if cell.tag().is_delta() {
-                    // Relative: expand against the previous row's value in this column.
-                    // A delta in the first row has nothing to be relative to, and a
-                    // delta whose width disagrees with the base is a column whose type
-                    // changed — both are refused rather than guessed at.
-                    let base = slot.ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?;
-                    apply_delta(base, cell).ok_or_else(|| Error::new(ErrorKind::TypeMismatch, 0))?
-                } else {
-                    cell
-                };
-                *slot = Some(value);
-                f(row_index, col, value)?;
-            }
-            // A short row means the columns it left out are unchanged.
-            for col in row.len()..columns {
-                let value = previous
-                    .get(col)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?;
-                f(row_index, col, value)?;
-            }
+    /// As the items of [`Rows`], or what `f` returns. Earlier rows have been visited then.
+    pub fn for_each_row(&self, mut f: impl FnMut(&ProfileRow<'a>) -> Result<()>) -> Result<()> {
+        let mut rows = self.rows();
+        while rows.advance()? {
+            f(&rows.row)?;
         }
         Ok(())
+    }
+}
+
+/// One row of a [`ProfileBuffer`], complete.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileRow<'a, const N: usize = DEFAULT_COLUMNS> {
+    /// Its position in the buffer, counting from zero.
+    pub index: usize,
+    /// When it was captured: as sent, or worked out from the row above. `None` when neither
+    /// is possible. It is never the time of another row.
+    pub time: Option<DateTime>,
+    cells: [Data<'a>; N],
+    columns: usize,
+}
+
+impl<'a, const N: usize> ProfileRow<'a, N> {
+    /// One absolute value per column.
+    ///
+    /// The clock column holds the value as sent, a `date-time` when it was worked out, and
+    /// null when the time is unknown.
+    #[must_use]
+    pub fn cells(&self) -> &[Data<'a>] {
+        self.cells.get(..self.columns).unwrap_or(&[])
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Source<'a> {
+    Array(SeqIter<'a>),
+    Compact { contents: Reader<'a>, fields: &'a [u8] },
+}
+
+/// Iterator over the rows of a [`ProfileBuffer`]. It ends after the first error.
+///
+/// The items are errors of kind [`ErrorKind::Unsupported`] when there are more than `N`
+/// columns, [`ErrorKind::InvalidValue`] when a row is no structure or has too many columns
+/// or when the first row leaves out a value, and [`ErrorKind::TypeMismatch`] when a
+/// difference does not fit the value above it.
+#[derive(Debug, Clone)]
+pub struct Rows<'a, const N: usize = DEFAULT_COLUMNS> {
+    source: Source<'a>,
+    clock: Option<usize>,
+    step: Option<i64>,
+    /// The last row, which the next one is relative to.
+    row: ProfileRow<'a, N>,
+    next: usize,
+    failed: bool,
+}
+
+impl<'a, const N: usize> Rows<'a, N> {
+    /// Move `self.row` to the next row. False at the end.
+    fn advance(&mut self) -> Result<bool> {
+        if self.failed {
+            return Ok(false);
+        }
+        let moved = self.try_advance();
+        self.failed = moved.is_err();
+        moved
+    }
+
+    fn try_advance(&mut self) -> Result<bool> {
+        let columns = self.row.columns;
+        let present = match &mut self.source {
+            Source::Array(rows) => {
+                let Some(row) = rows.next() else { return Ok(false) };
+                let row = row?.as_structure().ok_or_else(|| Error::new(ErrorKind::InvalidValue, 0))?;
+                if row.len() > columns {
+                    return Err(Error::new(ErrorKind::InvalidValue, 0));
+                }
+                if columns > N {
+                    return Err(Error::new(ErrorKind::Unsupported, 0));
+                }
+                for (col, cell) in row.iter().enumerate() {
+                    self.put(col, cell?)?;
+                }
+                row.len()
+            }
+            Source::Compact { contents, fields } => {
+                if contents.is_empty() {
+                    return Ok(false);
+                }
+                if columns > N {
+                    return Err(Error::new(ErrorKind::Unsupported, 0));
+                }
+                let mut fields = Reader::new(fields);
+                let mut contents = contents.clone();
+                let mut col = 0usize;
+                while !fields.is_empty() {
+                    let TypeDesc::Scalar(tag) = TypeDesc::parse(&mut fields)? else {
+                        return Err(Error::new(ErrorKind::Unsupported, 0));
+                    };
+                    self.put(col, Data::decode_scalar(&mut contents, tag)?)?;
+                    col = col.saturating_add(1);
+                }
+                if let Source::Compact { contents: rest, .. } = &mut self.source {
+                    *rest = contents;
+                }
+                col
+            }
+        };
+        // The columns a short row leaves out are unchanged.
+        for col in present..columns {
+            self.put(col, Data::Null)?;
+        }
+        self.row.index = self.next;
+        self.next = self.next.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Take the value sent for `col`, and store the absolute one.
+    fn put(&mut self, col: usize, sent: Data<'a>) -> Result<()> {
+        let first = self.next == 0;
+        let slot = self.row.cells.get_mut(col).ok_or_else(|| Error::new(ErrorKind::Unsupported, 0))?;
+        if self.clock == Some(col) {
+            if matches!(sent, Data::Null) {
+                self.row.time = self.row.time.zip(self.step).and_then(|(t, step)| t.moved_by(step));
+                *slot = self.row.time.map_or(Data::Null, Data::DateTime);
+            } else {
+                self.row.time = sent.as_datetime();
+                *slot = sent;
+            }
+            return Ok(());
+        }
+        if matches!(sent, Data::Null) || sent.is_delta() {
+            if first {
+                return Err(Error::new(ErrorKind::InvalidValue, 0));
+            }
+            if sent.is_delta() {
+                *slot = apply_delta(*slot, sent).ok_or_else(|| Error::new(ErrorKind::TypeMismatch, 0))?;
+            }
+        } else {
+            *slot = sent;
+        }
+        Ok(())
+    }
+}
+
+impl<'a, const N: usize> Iterator for Rows<'a, N> {
+    type Item = Result<ProfileRow<'a, N>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.advance() {
+            Ok(true) => Some(Ok(self.row)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 }
 
@@ -293,30 +522,44 @@ mod tests {
     use super::*;
     use crate::codec::Decode;
 
-    /// 002-bounded-profile-reads/SR-001
     #[test]
     fn surplus_columns_are_rejected_before_visiting_the_row() {
         let bytes = [1, 1, 2, 2, 17, 10, 17, 20];
         let data = Data::from_bytes(&bytes).unwrap();
-        let profile = ProfileBuffer::new(&data).unwrap();
         for columns in [0, 1] {
             let mut visits = 0;
-            let error = profile
-                .for_each_cell(columns, |_, _, _| {
+            let error = ProfileBuffer::new(&data, columns, None)
+                .unwrap()
+                .for_each_row(|_| {
                     visits += 1;
                     Ok(())
                 })
                 .unwrap_err();
             assert_eq!((error.kind, visits), (ErrorKind::InvalidValue, 0));
         }
-        let mut values = [0; 2];
-        profile
-            .for_each_cell(2, |_, col, value| {
-                values[col] = value.as_u64().unwrap();
+        assert_eq!(cells(&bytes, 2), [(0, 0, Some(10)), (0, 1, Some(20))]);
+    }
+
+    /// Every cell of a buffer, with its row and column.
+    fn cells(bytes: &[u8], columns: usize) -> alloc::vec::Vec<(usize, usize, Option<i64>)> {
+        let data = Data::from_bytes(bytes).unwrap();
+        let buffer = ProfileBuffer::new(&data, columns, None).unwrap();
+        let mut out = alloc::vec::Vec::new();
+        buffer
+            .for_each_row(|row| {
+                assert_eq!(row.cells().len(), columns, "every row yields every column");
+                out.extend(row.cells().iter().enumerate().map(|(col, v)| (row.index, col, v.as_i64())));
                 Ok(())
             })
             .unwrap();
-        assert_eq!(values, [10, 20]);
+        assert_eq!(buffer.len(), buffer.rows().map(Result::unwrap).count());
+        out
+    }
+
+    /// The error reading a buffer ends with.
+    fn failure(bytes: &[u8], columns: usize) -> ErrorKind {
+        let data = Data::from_bytes(bytes).unwrap();
+        ProfileBuffer::new(&data, columns, None).unwrap().for_each_row(|_| Ok(())).unwrap_err().kind
     }
 
     #[test]
@@ -355,16 +598,7 @@ mod tests {
             0x02, 0x02, 0x11, 0x07, 0x12, 0x00, 0x64, //
             0x02, 0x02, 0x00, 0x12, 0x00, 0xC8,
         ];
-        let d = Data::from_bytes(&raw).unwrap();
-        let buffer = ProfileBuffer::new(&d).unwrap();
-        assert_eq!(buffer.len(), 2);
-        let mut cells = alloc::vec::Vec::new();
-        buffer
-            .for_each_cell(2, |row, col, v| {
-                cells.push((row, col, v.as_i64()));
-                Ok(())
-            })
-            .unwrap();
+        let cells = cells(&raw, 2);
         assert_eq!(cells[0], (0, 0, Some(7)));
         assert_eq!(cells[1], (0, 1, Some(100)));
         assert_eq!(cells[2], (1, 0, Some(7)), "the repeated column carried forward");
@@ -381,16 +615,8 @@ mod tests {
             0x02, 0x02, 0x11, 0x07, 0x12, 0x00, 0x64, //
             0x02, 0x01, 0x11, 0x09,
         ];
-        let d = Data::from_bytes(&raw).unwrap();
-        let buffer = ProfileBuffer::new(&d).unwrap();
-        let mut cells = alloc::vec::Vec::new();
-        buffer
-            .for_each_cell(2, |row, col, v| {
-                cells.push((row, col, v.as_i64()));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(cells.len(), 4, "every row yields every column");
+        let cells = cells(&raw, 2);
+        assert_eq!(cells.len(), 4);
         assert_eq!(cells[2], (1, 0, Some(9)));
         assert_eq!(cells[3], (1, 1, Some(100)), "the column the row left out carried forward");
     }
@@ -410,15 +636,7 @@ mod tests {
             0x02, 0x01, 0x21, 0x00, 0x00, 0x00, 0xFA, //
             0x02, 0x01, 0x21, 0x00, 0x00, 0x01, 0x2C,
         ];
-        let d = Data::from_bytes(&raw).unwrap();
-        let buffer = ProfileBuffer::new(&d).unwrap();
-        let mut values = alloc::vec::Vec::new();
-        buffer
-            .for_each_cell(1, |_, _, v| {
-                values.push(v.as_u64());
-                Ok(())
-            })
-            .unwrap();
+        let values: alloc::vec::Vec<_> = cells(&raw, 1).into_iter().map(|(_, _, v)| v).collect();
         assert_eq!(values, [Some(1_000_000), Some(1_000_250), Some(1_000_550)]);
     }
 
@@ -435,37 +653,152 @@ mod tests {
         );
     }
 
-    /// A delta whose width disagrees with the value it follows is a column whose type
-    /// changed mid-buffer. Widening it silently would hand back a number nobody sent.
+    /// A register of four bytes that climbs slowly sends deltas of one or two bytes, and a
+    /// column that falls sends signed ones whatever type it has.
     #[test]
-    fn a_delta_of_the_wrong_width_is_refused_rather_than_widened() {
-        assert_eq!(apply_delta(Data::DoubleLongUnsigned(1000), Data::DeltaLongUnsigned(5)), None);
-        assert_eq!(apply_delta(Data::Unsigned(1), Data::DeltaInteger(1)), None);
-
+    fn a_delta_may_be_narrower_than_its_value_and_signed() {
+        for (base, delta, expected) in [
+            (Data::DoubleLongUnsigned(1000), Data::DeltaLongUnsigned(5), Data::DoubleLongUnsigned(1005)),
+            (Data::DoubleLongUnsigned(1000), Data::DeltaInteger(-1), Data::DoubleLongUnsigned(999)),
+            (Data::Unsigned(1), Data::DeltaInteger(-2), Data::Unsigned(255)),
+            (Data::Long64Unsigned(u64::MAX), Data::DeltaUnsigned(1), Data::Long64Unsigned(0)),
+            (Data::DoubleLong(-5), Data::DeltaUnsigned(200), Data::DoubleLong(195)),
+        ] {
+            assert_eq!(apply_delta(base, delta), Some(expected));
+        }
         let raw = [
             0x01, 0x02, //
             0x02, 0x01, 0x06, 0x00, 0x0F, 0x42, 0x40, //
             0x02, 0x01, 0x20, 0x00, 0xFA,
         ];
-        let d = Data::from_bytes(&raw).unwrap();
-        let buffer = ProfileBuffer::new(&d).unwrap();
-        assert_eq!(buffer.for_each_cell(1, |_, _, _| Ok(())).unwrap_err().kind, ErrorKind::TypeMismatch);
+        assert_eq!(cells(&raw, 1), [(0, 0, Some(1_000_000)), (1, 0, Some(1_000_250))]);
+    }
+
+    #[test]
+    fn a_delta_wider_than_its_value_is_refused() {
+        assert_eq!(apply_delta(Data::Unsigned(1), Data::DeltaLong(1)), None);
+        assert_eq!(apply_delta(Data::OctetString(&[1, 2, 3, 4]), Data::DeltaLong(1)), None);
+        let raw = [0x01, 0x02, 0x02, 0x01, 0x11, 0x07, 0x02, 0x01, 0x20, 0x00, 0xFA];
+        assert_eq!(failure(&raw, 1), ErrorKind::TypeMismatch);
     }
 
     /// A delta in the first row is relative to nothing.
     #[test]
     fn a_leading_delta_is_refused_like_a_leading_null() {
         let raw = [0x01, 0x01, 0x02, 0x01, 0x21, 0x00, 0x00, 0x00, 0x05];
-        let d = Data::from_bytes(&raw).unwrap();
-        let buffer = ProfileBuffer::new(&d).unwrap();
-        assert!(buffer.for_each_cell(1, |_, _, _| Ok(())).is_err());
+        assert_eq!(failure(&raw, 1), ErrorKind::InvalidValue);
     }
 
     #[test]
     fn a_leading_null_has_nothing_to_repeat_and_is_refused() {
         let raw = [0x01, 0x01, 0x02, 0x01, 0x00];
-        let d = Data::from_bytes(&raw).unwrap();
-        let buffer = ProfileBuffer::new(&d).unwrap();
-        assert!(buffer.for_each_cell(1, |_, _, _| Ok(())).is_err());
+        assert_eq!(failure(&raw, 1), ErrorKind::InvalidValue);
+    }
+
+    /// 2025-01-15 12:00 at UTC+1 as an octet string, a value; no time, a value; a row that is
+    /// cut before the time.
+    const UNTIMED: [u8; 29] = [
+        0x01, 0x03, //
+        0x02, 0x02, 0x11, 1, 0x09, 0x0C, 0x07, 0xE9, 1, 15, 3, 12, 0, 0, 0, 0xFF, 0xC4, 0, //
+        0x02, 0x02, 0x11, 2, 0x00, //
+        0x02, 0x01, 0x11, 3,
+    ];
+
+    fn times(columns: impl Into<Columns>, period: Option<u32>, newest_first: bool) -> [Option<i64>; 3] {
+        let data = Data::from_bytes(&UNTIMED).unwrap();
+        let mut buffer = ProfileBuffer::new(&data, columns, period).unwrap();
+        if newest_first {
+            buffer = buffer.newest_first();
+        }
+        let mut out = [Some(0); 3];
+        for row in buffer.rows() {
+            let row = row.unwrap();
+            assert_eq!(row.cells()[0].as_u64(), Some(row.index as u64 + 1));
+            out[row.index] = row.time.map(|t| t.to_unix_seconds().unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn a_time_left_out_is_worked_out_or_missing_but_never_repeated() {
+        const NOON: i64 = 1_736_938_800;
+        let objects = [CaptureObject::new(1, Obis::new(0, 0, 96, 1, 0, 255), 2, 0), CaptureObject::clock()];
+        assert_eq!(times(&objects, Some(900), false), [Some(NOON), Some(NOON + 900), Some(NOON + 1800)]);
+        assert_eq!(times(&objects, Some(900), true), [Some(NOON), Some(NOON - 900), Some(NOON - 1800)]);
+        assert_eq!(times(&objects, None, false), [Some(NOON), None, None]);
+        assert_eq!(times(&objects, Some(0), false), [Some(NOON), None, None]);
+        // Which column the clock is was not said.
+        let data = Data::from_bytes(&UNTIMED).unwrap();
+        let first = ProfileBuffer::new(&data, 2, Some(900)).unwrap().rows().next().unwrap().unwrap();
+        assert_eq!(first.time, None);
+    }
+
+    #[test]
+    fn capture_objects_name_the_columns() {
+        // { 3, 1-0:1.8.0*255, 2, 0 } and { 8, 0-0:1.0.0*255, 2, 0 }.
+        let raw = [
+            0x01, 0x02, //
+            0x02, 0x04, 0x12, 0, 3, 0x09, 6, 1, 0, 1, 8, 0, 255, 0x0F, 2, 0x12, 0, 0, //
+            0x02, 0x04, 0x12, 0, 8, 0x09, 6, 0, 0, 1, 0, 0, 255, 0x0F, 2, 0x12, 0, 0,
+        ];
+        let data = Data::from_bytes(&raw).unwrap();
+        assert_eq!(Columns::from_data(&data).unwrap(), Columns { count: 2, clock: Some(1) });
+        let list: Result<alloc::vec::Vec<_>> = CaptureObject::list(&data).unwrap().collect();
+        let list = list.unwrap();
+        assert_eq!(
+            list,
+            [CaptureObject::new(3, Obis::new(1, 0, 1, 8, 0, 255), 2, 0), CaptureObject::clock()]
+        );
+        assert_eq!(Columns::from(&list), Columns { count: 2, clock: Some(1) });
+        assert!(CaptureObject::list(&Data::Null).is_err());
+    }
+
+    /// Two rows of `structure { date-time, long-unsigned }`.
+    #[test]
+    fn a_compact_buffer_reads_like_an_array() {
+        let raw = [
+            0x13, 0x02, 0x02, 0x19, 0x12, 28, //
+            0x07, 0xE9, 1, 15, 3, 12, 0, 0, 0, 0xFF, 0xC4, 0, 0x00, 0x64, //
+            0x07, 0xE9, 1, 15, 3, 12, 15, 0, 0, 0xFF, 0xC4, 0, 0x00, 0x6E,
+        ];
+        let data = Data::from_bytes(&raw).unwrap();
+        let columns = Columns { count: 3, clock: Some(0) };
+        let buffer = ProfileBuffer::new(&data, Columns { count: 2, ..columns }, None).unwrap();
+        assert_eq!(buffer.len(), 2);
+        let rows: Result<alloc::vec::Vec<_>> = buffer.rows().collect();
+        let got = rows.unwrap();
+        assert_eq!(got[0].time.unwrap().to_unix_seconds(), Some(1_736_938_800));
+        assert_eq!(got[1].time.unwrap().to_unix_seconds(), Some(1_736_939_700));
+        assert_eq!((got[0].cells()[1].as_u64(), got[1].cells()[1].as_u64()), (Some(100), Some(110)));
+
+        // A third column that no row has a value for, and one column too few.
+        assert!(ProfileBuffer::new(&data, columns, None).unwrap().rows().next().unwrap().is_err());
+        assert_eq!(ProfileBuffer::new(&data, 1, None).unwrap_err().kind, ErrorKind::InvalidValue);
+        // A column that is a structure.
+        let nested = [0x13, 0x02, 0x01, 0x02, 0x01, 0x11, 0x01, 0x05];
+        let data = Data::from_bytes(&nested).unwrap();
+        assert_eq!(ProfileBuffer::new(&data, 1, None).unwrap_err().kind, ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn a_wide_profile_needs_a_larger_row() {
+        const WIDE: usize = 40;
+        let mut raw = alloc::vec![0x01, 0x01, 0x02, WIDE as u8];
+        raw.extend(core::iter::repeat_n([0x11, 0x07], WIDE).flatten());
+        assert_eq!(failure(&raw, WIDE), ErrorKind::Unsupported);
+        let data = Data::from_bytes(&raw).unwrap();
+        let mut rows = ProfileBuffer::new(&data, WIDE, None).unwrap().rows_with_capacity::<WIDE>();
+        assert_eq!(rows.next().unwrap().unwrap().cells().len(), WIDE);
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn reading_ends_after_an_error() {
+        // A row that is an integer, then a good one.
+        let raw = [0x01, 0x02, 0x11, 0x07, 0x02, 0x01, 0x11, 0x07];
+        let data = Data::from_bytes(&raw).unwrap();
+        let mut rows = ProfileBuffer::new(&data, 1, None).unwrap().rows();
+        assert!(rows.next().unwrap().is_err());
+        assert!(rows.next().is_none());
     }
 }

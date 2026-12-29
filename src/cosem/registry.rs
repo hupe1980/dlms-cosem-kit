@@ -114,6 +114,9 @@ mod tests {
         assert_eq!(attribute_name(7, 1, 2), Some("buffer"));
         assert_eq!(method_name(70, 2, 1), Some("remote_disconnect"));
         assert_eq!(method_name(15, 3, 1), Some("reply_to_hls_authentication"));
+        assert_eq!(attribute_name(62, 1, 2), Some("compact_buffer"));
+        assert_eq!(attribute_name(30, 0, 6), Some("required_protection"));
+        assert_eq!(method_name(70, 2, 4), Some("manual_reconnect"));
     }
 
     /// The counts the architecture notes and the cookbook quote.

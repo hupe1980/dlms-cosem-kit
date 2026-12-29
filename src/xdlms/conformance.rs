@@ -106,7 +106,6 @@ impl Conformance {
             | Self::BLOCK_TRANSFER_WITH_GET_OR_READ.bits()
             | Self::BLOCK_TRANSFER_WITH_SET_OR_WRITE.bits()
             | Self::BLOCK_TRANSFER_WITH_ACTION.bits()
-            | Self::ATTRIBUTE0_SUPPORTED_WITH_GET.bits()
             | Self::PRIORITY_MGMT_SUPPORTED.bits()
             | Self::ACCESS.bits()
             | Self::GENERAL_PROTECTION.bits(),

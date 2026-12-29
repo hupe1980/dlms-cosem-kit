@@ -1,12 +1,10 @@
 //! Information security: suites, keys, protection and authentication.
 //!
-//! Nothing here performs cryptography itself. [`CryptoProvider`] is the seam: the
-//! default implementation is built on RustCrypto and keeps keys in zeroised memory, and
-//! an implementation backed by a secure element, a TPM or a head-end HSM can hold them
-//! somewhere the application core never sees. That is how certified meters are built,
-//! and binding the algorithms into the stack is why two of the widely used C ports
-//! cannot do the asymmetric suites at all.
+//! [`CryptoProvider`] holds the keys, does the cryptography and hands out the invocation
+//! counters. The default implementation is built on RustCrypto and keeps keys in memory;
+//! one backed by a secure element or an HSM can keep them out of reach.
 
+mod authentication;
 pub mod counter;
 pub mod keys;
 mod protect;
@@ -19,6 +17,9 @@ pub(crate) mod wrap;
 #[cfg(feature = "suite0")]
 mod rustcrypto;
 
+pub use authentication::Authentication;
+#[cfg(any(feature = "client", feature = "server"))]
+pub(crate) use authentication::check_association;
 pub use counter::{InvocationCounter, REPLAY_WIDTH_MAX, REPLAY_WINDOW_MAX, ReplayWindow};
 pub use keys::{Key, KeyRef, KeyRing, KeyUsage, Secret, SystemTitle};
 pub use protect::{KeySet, Protector, SecurityPolicy, constant_time_eq};
@@ -77,15 +78,17 @@ impl SecuritySuite {
 
     /// The authentication tag length in bytes. DLMS truncates GCM's tag to 96 bits.
     pub const TAG_LEN: usize = 12;
-
-    /// The nonce length in bytes: an eight-byte system title and a four-byte counter.
-    pub const NONCE_LEN: usize = 12;
 }
 
-/// The cryptographic operations the protocol needs.
+/// The key store: cryptographic operations, randomness and the invocation counter.
 ///
-/// Implementors hold the key material. A [`keys::KeyRef`] names a key without exposing
-/// it, so a provider backed by a secure element can resolve it to a slot number.
+/// A [`keys::KeyRef`] names a key without exposing it, so a provider backed by a secure
+/// element can resolve it to a slot.
+///
+/// Every method takes `&self`, and `&P`, `Rc<P>` and `Arc<P>` are providers too. Everything
+/// that sends under one system title and one set of keys must share **one** provider: the
+/// servers of all logical devices of a meter, and its push sender. Two counters under one
+/// key repeat a GCM nonce, which gives the authentication subkey away.
 pub trait CryptoProvider {
     /// Authenticated encryption in place, returning the truncated tag.
     ///
@@ -124,13 +127,7 @@ pub trait CryptoProvider {
     /// A GMAC tag over the concatenation of `aad`, with no plaintext — what
     /// authentication-only protection and HLS mechanism 5 both compute.
     ///
-    /// The additional data arrives in **segments** rather than as one slice because in
-    /// authentication-only protection it is `SC ‖ AK ‖ APDU`: a short prefix followed by
-    /// a whole APDU that already sits in a buffer. Joining them would mean copying the
-    /// APDU into a scratch buffer sized for the largest PDU the association negotiated,
-    /// and an implementation that reaches for a fixed one instead silently stops working
-    /// at whatever size it chose. The tag is over the segments joined end to end; how
-    /// they are fed to the MAC is the provider's business.
+    /// The tag is over the segments joined end to end. They may be as long as an APDU.
     ///
     /// # Errors
     /// When the key is unknown to this provider, or the suite is not supported.
@@ -160,8 +157,8 @@ pub trait CryptoProvider {
 
     /// Fill `out` with random bytes.
     ///
-    /// Used for HLS challenges and ephemeral keys. A provider that cannot produce
-    /// randomness must fail rather than return anything predictable.
+    /// Used for HLS challenges and dedicated keys. A provider without a source of
+    /// randomness must fail, never return anything predictable.
     ///
     /// # Errors
     /// When no entropy source is available.
@@ -169,38 +166,105 @@ pub trait CryptoProvider {
 
     /// The **bytes** of the authentication key.
     ///
-    /// This is the one key the protocol needs as data rather than as a key: DLMS feeds
-    /// `SC ‖ AK ‖ …` into GCM's additional authenticated data, so a stack that cannot
-    /// read the authentication key cannot form the AAD at all — no arrangement of traits
-    /// changes that, and pretending otherwise would mean a secure-element provider that
-    /// silently authenticated the wrong bytes. Every other key stays behind
-    /// [`keys::KeyRef`] and never leaves the provider.
-    ///
-    /// `None` when the provider holds none, which is right only for an association with
-    /// no protection.
+    /// DLMS feeds this key into GCM's additional authenticated data, so the protocol needs
+    /// its bytes. Every other key stays behind [`keys::KeyRef`]. `None` is right only
+    /// without protection and without HLS-GMAC.
     fn authentication_key(&self) -> Option<&[u8]>;
 
-    /// The dedicated key this end offers in its `InitiateRequest`, if the caller
-    /// configured one.
+    /// Take the next invocation counter. No value is ever returned twice.
     ///
-    /// A client that returns `Some` here proposes a dedicated association; a server
-    /// never offers one and may leave this at the default.
-    fn dedicated_key(&self) -> Option<&[u8]> {
-        None
-    }
-
-    /// Install the dedicated key an association just negotiated.
-    ///
-    /// The server calls this when a client delivers one inside the ciphered
-    /// `InitiateRequest`. A provider that cannot hold one refuses, and the association
-    /// then continues on the global key set rather than failing every message.
+    /// A provider that persists does so before it returns, and fails if it cannot.
     ///
     /// # Errors
-    /// [`ErrorKind::Unsupported`] when this provider cannot hold a dedicated key.
-    fn set_dedicated_key(&mut self, _key: keys::Key) -> Result<()> {
-        Err(Error::new(ErrorKind::Unsupported, 0))
-    }
+    /// When the counter is exhausted (the keys must then be changed) or cannot be stored.
+    fn next_counter(&self) -> Result<u32>;
 
-    /// Forget the dedicated key, so it cannot outlive the association that negotiated it.
-    fn clear_dedicated_key(&mut self) {}
+    /// The last counter value handed out. **Persist this**, and restore it at the start.
+    fn last_counter(&self) -> u32;
+
+    /// Move the counter forward: every value sent from now on is at least `next`.
+    ///
+    /// For a client told by a meter which value it expects.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidValue`] when `next` has already been handed out.
+    fn advance_counter_to(&self, next: u32) -> Result<()>;
 }
+
+macro_rules! forward_provider {
+    ($(#[$cfg:meta])* $ty:ty) => {
+        $(#[$cfg])*
+        impl<P: CryptoProvider + ?Sized> CryptoProvider for $ty {
+            fn aead_seal(
+                &self,
+                key: keys::KeyRef<'_>,
+                suite: SecuritySuite,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+            ) -> Result<[u8; 12]> {
+                (**self).aead_seal(key, suite, nonce, aad, buf)
+            }
+
+            fn aead_open(
+                &self,
+                key: keys::KeyRef<'_>,
+                suite: SecuritySuite,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag: &[u8; 12],
+            ) -> Result<()> {
+                (**self).aead_open(key, suite, nonce, aad, buf, tag)
+            }
+
+            fn gmac(
+                &self,
+                key: keys::KeyRef<'_>,
+                suite: SecuritySuite,
+                nonce: &[u8; 12],
+                aad: &[&[u8]],
+            ) -> Result<[u8; 12]> {
+                (**self).gmac(key, suite, nonce, aad)
+            }
+
+            fn key_wrap(&self, kek: keys::KeyRef<'_>, key: &[u8], out: &mut [u8]) -> Result<usize> {
+                (**self).key_wrap(kek, key, out)
+            }
+
+            fn key_unwrap(&self, kek: keys::KeyRef<'_>, wrapped: &[u8], out: &mut [u8]) -> Result<usize> {
+                (**self).key_unwrap(kek, wrapped, out)
+            }
+
+            fn random(&self, out: &mut [u8]) -> Result<()> {
+                (**self).random(out)
+            }
+
+            fn authentication_key(&self) -> Option<&[u8]> {
+                (**self).authentication_key()
+            }
+
+            fn next_counter(&self) -> Result<u32> {
+                (**self).next_counter()
+            }
+
+            fn last_counter(&self) -> u32 {
+                (**self).last_counter()
+            }
+
+            fn advance_counter_to(&self, next: u32) -> Result<()> {
+                (**self).advance_counter_to(next)
+            }
+        }
+    };
+}
+
+forward_provider!(&P);
+forward_provider!(
+    #[cfg(feature = "alloc")]
+    alloc::rc::Rc<P>
+);
+forward_provider!(
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    alloc::sync::Arc<P>
+);

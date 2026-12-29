@@ -1,7 +1,6 @@
 //! Applying and removing protection.
 //!
-//! The composition rules are the part worth stating plainly, because the three modes
-//! authenticate different things:
+//! What the tag covers depends on the mode:
 //!
 //! | Security control | Additional authenticated data | Payload |
 //! |---|---|---|
@@ -9,9 +8,7 @@
 //! | authenticated only | `SC ‖ AK ‖ plaintext` | plaintext ‖ tag |
 //! | encrypted only | *(none)* | ciphertext |
 //!
-//! An implementation that authenticates the ciphertext in the second row, or omits the
-//! authentication key from the first, produces frames that decode locally and are
-//! rejected by every other stack.
+//! `SC` is the security control byte and `AK` the authentication key.
 
 use crate::codec::{Error, ErrorKind, Result};
 use crate::xdlms::SecurityControl;
@@ -36,16 +33,6 @@ pub enum KeySet {
 }
 
 impl KeySet {
-    /// The key this set resolves to.
-    #[must_use]
-    pub const fn usage(self) -> KeyUsage {
-        match self {
-            Self::GlobalUnicast => KeyUsage::GlobalUnicastEncryption,
-            Self::GlobalBroadcast => KeyUsage::GlobalBroadcastEncryption,
-            Self::Dedicated => KeyUsage::Dedicated,
-        }
-    }
-
     /// Whether the security control byte's broadcast bit is set for this key set.
     #[must_use]
     pub const fn is_broadcast(self) -> bool {
@@ -60,6 +47,15 @@ impl KeySet {
 }
 
 /// What protection an association applies and demands.
+///
+/// Authentication without encryption computes its tag over `SC ‖ AK ‖ APDU`, which is also
+/// what HLS-GMAC computes over a challenge. A peer that chooses the challenge can therefore
+/// obtain a tag over bytes of its choice, so prefer
+/// [`authenticated_encrypted`](Self::authenticated_encrypted) with
+/// [`Authentication::HighGmac`](super::Authentication::HighGmac).
+///
+/// Encryption without authentication protects a push but not an association: both engines
+/// refuse it when they are built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SecurityPolicy {
     /// The suite in use.
@@ -71,11 +67,9 @@ pub struct SecurityPolicy {
     /// Which key set protects an APDU — and, on the receiving side, which one this end
     /// will *accept*.
     ///
-    /// The security control byte's broadcast bit is the sender's claim. Letting it choose
-    /// the key would hand an attacker that choice, and a broadcast key is shared with a
-    /// whole fleet: a unicast exchange accepted under one lets any fleet member speak as
-    /// the head-end, with a tag that verifies. So this states what is demanded, and a
-    /// frame whose bit disagrees is refused before a key is touched.
+    /// A frame whose broadcast bit disagrees is refused before a key is touched: every
+    /// meter of a fleet holds the broadcast key. An association accepts only the unicast
+    /// and the dedicated set; the broadcast set is for pushes and their listeners.
     pub key_set: KeySet,
 }
 
@@ -97,17 +91,17 @@ impl SecurityPolicy {
 
     /// The same protection on the **global unicast** key set.
     ///
-    /// The `InitiateRequest` and `InitiateResponse` are always protected this way, even
-    /// in an association that will use a dedicated key for everything afterwards: the
-    /// dedicated key is *delivered* inside the ciphered `InitiateRequest`, so nothing
-    /// can be protected with it before that message has been opened. The same holds for
-    /// HLS, which runs before the association is open.
+    /// The Initiate exchange is always protected this way: the dedicated key travels
+    /// inside it. The HLS proofs use this key set too.
     #[must_use]
     pub const fn global(self) -> Self {
         Self { key_set: KeySet::GlobalUnicast, ..self }
     }
 
     /// The same protection with the dedicated key set, or back on the unicast one.
+    ///
+    /// For a client this asks for a dedicated key: the session generates a new one for
+    /// every association and forgets it at the end. A server follows its client.
     #[must_use]
     pub const fn with_dedicated(self, dedicated: bool) -> Self {
         Self { key_set: if dedicated { KeySet::Dedicated } else { KeySet::GlobalUnicast }, ..self }
@@ -134,12 +128,6 @@ impl SecurityPolicy {
         self.key_set.is_broadcast()
     }
 
-    /// Which key this policy's key set resolves to.
-    #[must_use]
-    pub const fn key_usage(self) -> KeyUsage {
-        self.key_set.usage()
-    }
-
     /// The security control byte this policy produces.
     #[must_use]
     pub const fn control(self) -> SecurityControl {
@@ -156,9 +144,7 @@ impl SecurityPolicy {
     /// Check that a received security control byte is at least as strong as this
     /// policy demands.
     ///
-    /// This is the downgrade check. A peer that stops encrypting, or drops to a weaker
-    /// suite, is refused here rather than quietly accepted — which is the whole point
-    /// of negotiating a policy in the first place.
+    /// This is the downgrade check.
     ///
     /// # Errors
     /// [`ErrorKind::UnexpectedMessage`] when the received protection is weaker, the
@@ -192,12 +178,14 @@ impl SecurityPolicy {
 pub struct Protector<P> {
     provider: P,
     policy: SecurityPolicy,
+    /// The key of the open association, when it negotiated one of its own.
+    dedicated: Option<Key>,
 }
 
 impl<P: CryptoProvider> Protector<P> {
     /// A protector over `provider` applying `policy`.
     pub const fn new(provider: P, policy: SecurityPolicy) -> Self {
-        Self { provider, policy }
+        Self { provider, policy, dedicated: None }
     }
 
     /// The policy in force for service APDUs.
@@ -205,14 +193,30 @@ impl<P: CryptoProvider> Protector<P> {
         self.policy
     }
 
-    /// Switch service APDUs between the global and the dedicated key set.
-    ///
-    /// A server learns which to use from the `InitiateRequest` — a client that delivers
-    /// a dedicated key expects `ded-` tagged APDUs back — so this cannot be settled at
-    /// construction. Both ends must agree, or every APDU decrypts to noise and fails its
-    /// tag.
-    pub const fn set_dedicated(&mut self, dedicated: bool) {
-        self.policy = self.policy.with_dedicated(dedicated);
+    /// Protect service APDUs with this association's own key, or, with `None`, forget that
+    /// key and go back to the global set.
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) fn set_dedicated_key(&mut self, key: Option<Key>) {
+        self.policy = self.policy.with_dedicated(key.is_some());
+        self.dedicated = key;
+    }
+
+    /// The open association's own key, to deliver it to the server.
+    #[cfg(feature = "client")]
+    pub(crate) fn dedicated_key(&self) -> Option<&[u8]> {
+        self.dedicated.as_ref().map(Key::expose)
+    }
+
+    fn key(&self, policy: SecurityPolicy) -> Result<KeyRef<'_>> {
+        match policy.key_set {
+            KeySet::GlobalUnicast => Ok(KeyRef::Usage(KeyUsage::GlobalUnicastEncryption)),
+            KeySet::GlobalBroadcast => Ok(KeyRef::Usage(KeyUsage::GlobalBroadcastEncryption)),
+            KeySet::Dedicated => self
+                .dedicated
+                .as_ref()
+                .map(|k| KeyRef::Raw(k.expose()))
+                .ok_or_else(|| Error::new(ErrorKind::Unsupported, 0)),
+        }
     }
 
     /// The provider, for operations that are not protection — challenges, key wrap.
@@ -220,7 +224,7 @@ impl<P: CryptoProvider> Protector<P> {
         &self.provider
     }
 
-    /// The provider, mutably — for installing the dedicated key of an association.
+    /// The provider, mutably, for changing its keys.
     pub const fn provider_mut(&mut self) -> &mut P {
         &mut self.provider
     }
@@ -265,7 +269,6 @@ impl<P: CryptoProvider> Protector<P> {
     ) -> Result<&'o [u8]> {
         let control = policy.control();
         let iv = nonce(system_title, invocation_counter);
-        let key = KeyRef::Usage(policy.key_usage());
 
         if policy.is_none() {
             let n = plaintext.len();
@@ -274,6 +277,7 @@ impl<P: CryptoProvider> Protector<P> {
                 .copy_from_slice(plaintext);
             return Ok(&out[..n]);
         }
+        let key = self.key(policy)?;
 
         let needed = plaintext.len() + if policy.authenticated { SecuritySuite::TAG_LEN } else { 0 };
         if out.len() < needed {
@@ -331,12 +335,11 @@ impl<P: CryptoProvider> Protector<P> {
     ) -> Result<&'o [u8]> {
         policy.check_received(control)?;
         let iv = nonce(system_title, invocation_counter);
-        let key = KeyRef::Usage(policy.key_usage());
-        let suite = SecuritySuite::from_id(control.suite())?;
-
         if control.is_plain() {
             return Ok(payload);
         }
+        let key = self.key(policy)?;
+        let suite = SecuritySuite::from_id(control.suite())?;
         if !control.authenticated() {
             self.provider.aead_open_unauthenticated(key, suite, &iv, payload)?;
             return Ok(payload);
@@ -362,28 +365,7 @@ impl<P: CryptoProvider> Protector<P> {
         Ok(&payload[..len])
     }
 
-    /// A GMAC over the security control byte, the authentication key and `data`.
-    ///
-    /// This is both the authentication-only protection tag and the HLS mechanism 5
-    /// response, which is why it is one function.
-    ///
-    /// The three parts are handed to the provider as segments rather than joined, so
-    /// `data` may be a whole APDU of any size. Joining them into a fixed buffer here is
-    /// how authentication-only protection quietly acquires a maximum PDU size that
-    /// nothing in the standard has.
-    ///
-    /// # Errors
-    /// When the provider fails or the suite is not one it implements.
-    pub fn gmac_over(
-        &self,
-        control: SecurityControl,
-        auth_key: &[u8],
-        iv: &[u8; 12],
-        data: &[u8],
-    ) -> Result<[u8; 12]> {
-        self.gmac_with(self.policy, control, auth_key, iv, data)
-    }
-
+    /// A GMAC over `SC ‖ AK ‖ data`: the authentication-only tag and the HLS proof.
     fn gmac_with(
         &self,
         policy: SecurityPolicy,
@@ -393,7 +375,7 @@ impl<P: CryptoProvider> Protector<P> {
         data: &[u8],
     ) -> Result<[u8; 12]> {
         self.provider.gmac(
-            KeyRef::Usage(policy.key_usage()),
+            self.key(policy)?,
             SecuritySuite::from_id(control.suite())?,
             iv,
             &[&[control.0][..], auth_key, data],
@@ -407,7 +389,7 @@ impl<P: CryptoProvider> Protector<P> {
     /// and counter, so each side's answer is bound to its own identity.
     ///
     /// # Errors
-    /// When the provider fails or the challenge is longer than the buffer allows.
+    /// When the provider fails.
     pub fn hls_gmac_response(
         &self,
         system_title: &SystemTitle,
@@ -443,11 +425,7 @@ impl<P: CryptoProvider> Protector<P> {
             return Err(Error::new(ErrorKind::InvalidLength, 0));
         }
         let control = SecurityControl(response[0]);
-        // The reply's own security control byte is the peer's claim about how it
-        // computed the tag, and every field of it feeds the tag we are about to
-        // recompute. A peer that names a different suite, or sets the encryption,
-        // broadcast or compression bits, is not answering the challenge that was sent —
-        // and verifying under whatever it claimed would let it choose the construction.
+        // The control byte feeds the tag, so the peer must not choose it.
         if !control.authenticated()
             || control.encrypted()
             || control.broadcast_key()
@@ -546,8 +524,6 @@ mod tests {
         let unicast = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0);
         let broadcast = unicast.with_broadcast(true);
 
-        assert_eq!(unicast.key_usage(), KeyUsage::GlobalUnicastEncryption);
-        assert_eq!(broadcast.key_usage(), KeyUsage::GlobalBroadcastEncryption);
         assert!(broadcast.control().broadcast_key());
         assert!(!unicast.control().broadcast_key());
 
@@ -583,7 +559,7 @@ mod tests {
         let p = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite2)
             .with_dedicated(true)
             .with_broadcast(true);
-        assert_eq!(p.global().key_usage(), KeyUsage::GlobalUnicastEncryption);
+        assert_eq!(p.global().key_set, KeySet::GlobalUnicast);
         assert_eq!(p.global().suite, SecuritySuite::Suite2, "and changes nothing else");
     }
 }

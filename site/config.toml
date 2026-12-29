@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/dlms-cosem-kit"
 title = "dlms-cosem-kit"
-description = "DLMS/COSEM (IEC 62056) in one Rust crate: sans-I/O, no_std, client and server, AES-GCM protection, HDLC, the TCP/UDP wrapper and the P1 customer interface."
+description = "Rust library for DLMS/COSEM (IEC 62056): read smart meters over HDLC or TCP, receive encrypted pushes, host COSEM objects. Works with no_std."
 default_language = "en"
 author = "hupe1980"
 
@@ -28,3 +28,24 @@ crate_name = "dlms-cosem-kit"
 crates_io = "https://crates.io/crates/dlms-cosem-kit"
 docs_rs = "https://docs.rs/dlms-cosem-kit"
 license = "MIT OR Apache-2.0"
+
+# Questions on the landing page. The same text feeds the visible section and its JSON-LD.
+[[extra.faq]]
+q = "What is DLMS/COSEM?"
+a = "DLMS/COSEM (IEC 62056) is the protocol that most electricity, gas and water smart meters speak. COSEM describes the data of a meter as objects with OBIS codes. DLMS carries the requests that read and write them."
+
+[[extra.faq]]
+q = "How do I read a smart meter in Rust?"
+a = "Add dlms-cosem-kit, connect a WrapperTransport for TCP or an HdlcTransport for serial and optical links, and call read_register or read_profile on the Client. You need the address and client number of the meter, and usually a password or keys from its operator."
+
+[[extra.faq]]
+q = "Can it decode the customer port of my meter?"
+a = "Pushes over HDLC, M-Bus and the TCP wrapper are supported, and so are P1 telegrams (DSMR, eMUCs). Published captures from Aidon, Iskraemeco, Kaifa, Kamstrup and Landis+Gyr meters are part of the tests. An encrypted push needs the key from your network operator."
+
+[[extra.faq]]
+q = "Does it run on a microcontroller?"
+a = "Yes. The protocol core is no_std, needs no allocator and has no unsafe code. CI builds it for Cortex-M and RISC-V and checks the Cortex-M build for panic code."
+
+[[extra.faq]]
+q = "Which security does it support?"
+a = "AES-GCM encryption and authentication in suites 0, 1 and 2, passwords (LLS) and HLS with GMAC, with replay protection. The signatures and key agreement of suites 1 and 2 are not supported."

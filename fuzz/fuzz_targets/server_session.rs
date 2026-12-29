@@ -1,9 +1,5 @@
 #![no_main]
-//! The server state machine, driven by an attacker.
-//!
-//! A decoder target proves a single message cannot crash the parser. This proves a
-//! *sequence* cannot: the same server sees message after message with no handshake, in
-//! any order, and must answer or refuse each without aborting.
+//! The server state machine: a sequence of hostile messages without a handshake.
 
 use dlms_cosem_kit::axdr::Data;
 use dlms_cosem_kit::codec::Writer;
@@ -42,8 +38,9 @@ fuzz_target!(|bytes: &[u8]| {
     let mut server: Server<Meter, RustCryptoProvider<FixedRandom>> = Server::new(
         ServerConfig::default(),
         Meter,
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     let mut out = [0u8; 2048];
     // Split the input into messages on a marker byte, so one case is a whole session.
     for message in bytes.split(|b| *b == 0xFE) {

@@ -68,38 +68,27 @@ pub enum KeyUsage {
     Authentication,
     /// The key-encrypting key, under which other keys are wrapped for transport.
     KeyEncrypting,
-    /// The key negotiated for this association only, carried in the InitiateRequest.
-    Dedicated,
-}
-
-impl KeyUsage {
-    /// The `Key-Id` this usage has in `general-ciphering`'s identified-key form.
-    ///
-    /// `Key-Id` is an enumeration of exactly two values — `global-unicast-encryption-key`
-    /// (0) and `global-broadcast-encryption-key` (1). Every other usage answers `None`
-    /// rather than inventing a number: the authentication key in particular is *never* an
-    /// identified key, because identified-key names the key that deciphers the content
-    /// and the authentication key never does that.
-    #[must_use]
-    pub const fn key_id(self) -> Option<u8> {
-        match self {
-            Self::GlobalUnicastEncryption => Some(0),
-            Self::GlobalBroadcastEncryption => Some(1),
-            Self::Authentication | Self::KeyEncrypting | Self::Dedicated => None,
-        }
-    }
 }
 
 /// A reference to a key, without the key.
 ///
 /// A provider resolves this to material it holds — bytes in memory, a slot in a secure
 /// element, a handle in an HSM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum KeyRef<'a> {
     /// One of the well-known keys of this association.
     Usage(KeyUsage),
     /// Raw bytes supplied by the caller, for one operation.
     Raw(&'a [u8]),
+}
+
+impl fmt::Debug for KeyRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(u) => write!(f, "Usage({u:?})"),
+            Self::Raw(_) => f.write_str("Raw([REDACTED])"),
+        }
+    }
 }
 
 impl From<KeyUsage> for KeyRef<'_> {
@@ -110,21 +99,9 @@ impl From<KeyUsage> for KeyRef<'_> {
 
 /// A symmetric key: 16 bytes for suites 0 and 1, 32 for suite 2.
 ///
-/// Fixed capacity, so it needs no allocator. `Debug` prints `[REDACTED]`, so a
-/// structured log or a `defmt` trace of anything containing a key cannot leak it by
-/// accident.
-///
-/// The bytes are cleared on drop **when the `crypto` feature is on**, which is what
-/// brings in `zeroize`. Without it there is no way to clear them that the optimiser is
-/// obliged to keep — a plain `fill(0)` on a value about to die is exactly the store a
-/// compiler is allowed to delete — so the crate does not pretend to. Any build that
-/// handles real keys has `crypto` on, because `suite0` implies it.
-///
-/// The length is carried rather than fixed by a type parameter because the suite decides
-/// it and the suite arrives on the wire. A ring that could only hold 128-bit keys made
-/// suite 2 unreachable through [`KeyRef::Usage`] — the only form the protection layer
-/// uses — however completely the provider implemented AES-256.
-#[derive(Clone, PartialEq, Eq)]
+/// `Debug` prints `[REDACTED]`, comparison takes constant time, and the bytes are cleared on
+/// drop when the `crypto` feature is on (`suite0` implies it).
+#[derive(Clone)]
 pub struct Key {
     buf: [u8; Self::MAX_LEN],
     len: u8,
@@ -170,8 +147,7 @@ impl Key {
         Ok(Self { buf, len: bytes.len() as u8 })
     }
 
-    /// The bytes. Every call site is a place a key could escape, so there is exactly one
-    /// and it is named.
+    /// The bytes.
     #[must_use]
     pub fn expose(&self) -> &[u8] {
         self.buf.get(..usize::from(self.len)).unwrap_or(&[])
@@ -189,6 +165,14 @@ impl Key {
         false
     }
 }
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        super::constant_time_eq(self.expose(), other.expose())
+    }
+}
+
+impl Eq for Key {}
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -216,12 +200,8 @@ impl From<[u8; 32]> for Key {
     }
 }
 
-/// A variable-length credential: an LLS password, or an HLS shared secret.
-///
-/// Fixed capacity, so it needs no allocator, and 64 bytes because that is the longest
-/// challenge the Blue Book allows. Like [`Key`] it prints as `[REDACTED]`, and clears
-/// itself when dropped under the same condition and for the same reason.
-#[derive(Clone, PartialEq, Eq)]
+/// A password of up to 64 bytes. Printed, compared and cleared like a [`Key`].
+#[derive(Clone)]
 pub struct Secret {
     buf: [u8; Self::MAX_LEN],
     len: u8,
@@ -245,13 +225,20 @@ impl Secret {
         Ok(Self { buf, len: bytes.len() as u8 })
     }
 
-    /// The bytes. Every call site is a place a secret could escape, so there is exactly
-    /// one and it is named.
+    /// The bytes.
     #[must_use]
     pub fn expose(&self) -> &[u8] {
         &self.buf[..usize::from(self.len)]
     }
 }
+
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        super::constant_time_eq(self.expose(), other.expose())
+    }
+}
+
+impl Eq for Secret {}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -267,7 +254,42 @@ impl Drop for Secret {
     }
 }
 
-/// The symmetric keys of one association.
+/// A buffer for plaintext and key bytes, cleared when it is dropped.
+#[cfg(any(feature = "client", feature = "server"))]
+pub(crate) struct Wiped<const N: usize>([u8; N]);
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl<const N: usize> Wiped<N> {
+    pub(crate) const fn new() -> Self {
+        Self([0; N])
+    }
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl<const N: usize> core::ops::Deref for Wiped<N> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl<const N: usize> core::ops::DerefMut for Wiped<N> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+#[cfg(all(feature = "crypto", any(feature = "client", feature = "server")))]
+impl<const N: usize> Drop for Wiped<N> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
+/// The long-lived symmetric keys of one device.
 ///
 /// Every entry is a [`Key`], so one ring serves suite 0, suite 1 and suite 2 without the
 /// caller choosing a width at compile time.
@@ -281,28 +303,19 @@ pub struct KeyRing {
     pub gak: Option<Key>,
     /// Key-encrypting key, also called the master key.
     pub kek: Option<Key>,
-    /// The key for this association only, delivered inside the ciphered
-    /// InitiateRequest. Dropped when the association is released.
-    pub dedicated: Option<Key>,
 }
 
 impl KeyRing {
     /// A ring with the two 128-bit keys an ordinary suite-0 association needs.
     #[must_use]
     pub const fn new(guek: [u8; 16], gak: [u8; 16]) -> Self {
-        Self { guek: Some(Key::new(guek)), gak: Some(Key::new(gak)), gbek: None, kek: None, dedicated: None }
+        Self { guek: Some(Key::new(guek)), gak: Some(Key::new(gak)), gbek: None, kek: None }
     }
 
     /// A ring with the two 256-bit keys a suite-2 association needs.
     #[must_use]
     pub const fn new_256(guek: [u8; 32], gak: [u8; 32]) -> Self {
-        Self {
-            guek: Some(Key::new_256(guek)),
-            gak: Some(Key::new_256(gak)),
-            gbek: None,
-            kek: None,
-            dedicated: None,
-        }
+        Self { guek: Some(Key::new_256(guek)), gak: Some(Key::new_256(gak)), gbek: None, kek: None }
     }
 
     /// The key for a usage, if the ring holds it.
@@ -313,7 +326,6 @@ impl KeyRing {
             KeyUsage::GlobalBroadcastEncryption => self.gbek.as_ref(),
             KeyUsage::Authentication => self.gak.as_ref(),
             KeyUsage::KeyEncrypting => self.kek.as_ref(),
-            KeyUsage::Dedicated => self.dedicated.as_ref(),
         };
         slot.map(Key::expose)
     }
@@ -325,19 +337,7 @@ impl KeyRing {
             KeyUsage::GlobalBroadcastEncryption => self.gbek = Some(key),
             KeyUsage::Authentication => self.gak = Some(key),
             KeyUsage::KeyEncrypting => self.kek = Some(key),
-            KeyUsage::Dedicated => self.dedicated = Some(key),
         }
-    }
-
-    /// Install the dedicated key for an association.
-    pub fn set_dedicated(&mut self, key: Key) {
-        self.dedicated = Some(key);
-    }
-
-    /// Forget the dedicated key. Called when the association is released, so a key
-    /// cannot outlive the association that negotiated it.
-    pub fn clear_dedicated(&mut self) {
-        self.dedicated = None;
     }
 }
 
@@ -352,19 +352,6 @@ pub const fn nonce(system_title: &SystemTitle, invocation_counter: u32) -> [u8; 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `Key-Id` is an enumeration of two values. The authentication key is not one of
-    /// them — `identified-key` names the key that deciphers the content, and the
-    /// authentication key never does that — so answering `2` would put a number the
-    /// standard does not define into a `general-ciphering` header.
-    #[test]
-    fn only_the_two_ciphering_keys_have_a_key_id() {
-        assert_eq!(KeyUsage::GlobalUnicastEncryption.key_id(), Some(0));
-        assert_eq!(KeyUsage::GlobalBroadcastEncryption.key_id(), Some(1));
-        assert_eq!(KeyUsage::Authentication.key_id(), None);
-        assert_eq!(KeyUsage::KeyEncrypting.key_id(), None);
-        assert_eq!(KeyUsage::Dedicated.key_id(), None);
-    }
 
     #[test]
     fn a_nonce_is_the_title_then_the_counter() {
@@ -391,6 +378,7 @@ mod tests {
             let ring = KeyRing::new([1; 16], [2; 16]);
             let printed = format!("{ring:?}");
             assert!(!printed.contains('1'), "no key bytes in a Debug rendering: {printed}");
+            assert_eq!(format!("{:?}", KeyRef::Raw(&[0xAB; 4])), "Raw([REDACTED])");
         }
     }
 
@@ -405,15 +393,5 @@ mod tests {
         // And a length no suite defines is refused rather than padded.
         assert!(Key::from_slice(&[0u8; 24]).is_err());
         assert!(Key::from_slice(&[0u8; 32]).is_ok());
-    }
-
-    #[test]
-    fn a_dedicated_key_can_be_dropped_without_dropping_the_ring() {
-        let mut ring = KeyRing::new([1; 16], [2; 16]);
-        ring.set_dedicated(Key::new([3; 16]));
-        assert!(ring.get(KeyUsage::Dedicated).is_some());
-        ring.clear_dedicated();
-        assert!(ring.get(KeyUsage::Dedicated).is_none());
-        assert!(ring.get(KeyUsage::GlobalUnicastEncryption).is_some());
     }
 }

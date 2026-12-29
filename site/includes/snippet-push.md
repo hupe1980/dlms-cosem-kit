@@ -1,14 +1,15 @@
 ```rust
+let mut link = PushLink::hdlc(&mut storage);
 let mut listener = NotificationListener::new(
-    RustCryptoProvider::new(KeyRing::default()),
+    RustCryptoProvider::os(KeyRing::default(), 0),
     SingleMeterKeys::new(meter_title, KeyRing::new(guek, gak)),
     SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0),
 );
 
-let mut scratch = [0u8; 512];
-if let Ok(push) = listener.handle(frame, &mut scratch) {
-    for field in push.body.as_structure().into_iter().flat_map(|s| s.iter()) {
-        println!("{:?}", field);
+while let Some(apdu) = link.next_apdu(&mut input)? {
+    let push = listener.open(apdu, None, &mut plain)?;
+    for item in push.notification.items().into_iter().flatten() {
+        println!("{} {:?}", item.logical_name, item.value);
     }
 }
 ```

@@ -1,9 +1,9 @@
 [package]
 name = "dlms-cosem-kit"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
-description = "DLMS/COSEM client and server for Rust with a no_std protocol core, selective profile reads, block transfer and AES-GCM protection"
+description = "DLMS/COSEM (IEC 62056) for smart meters: read meters over HDLC or TCP, receive encrypted pushes, host COSEM objects. Sans-I/O and no_std."
 homepage = "https://hupe1980.github.io/dlms-cosem-kit/"
 documentation = "https://docs.rs/dlms-cosem-kit"
 repository = "https://github.com/hupe1980/dlms-cosem-kit"
@@ -23,12 +23,11 @@ include = [
 
 [dependencies]
 bitflags = { version = "2.9", default-features = false }
-heapless = { version = "0.8", default-features = false, optional = true }
 zeroize = { version = "1.8", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false, optional = true }
-aes = { version = "0.8", default-features = false, optional = true }
-aes-gcm = { version = "0.10", default-features = false, features = ["aes"], optional = true }
-ghash = { version = "0.5", default-features = false, optional = true }
+aes = { version = "0.8", default-features = false, features = ["zeroize"], optional = true }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "zeroize"], optional = true }
+ghash = { version = "0.5", default-features = false, features = ["zeroize"], optional = true }
 aes-kw = { version = "0.2", default-features = false, optional = true }
 getrandom = { version = "0.3", optional = true }
 
@@ -55,8 +54,6 @@ suite0 = ["crypto", "dep:aes", "dep:aes-gcm", "dep:aes-kw", "dep:ghash"]
 sn = []
 
 obis-names = []
-
-heapless = ["dep:heapless"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dlms_audit)'] }

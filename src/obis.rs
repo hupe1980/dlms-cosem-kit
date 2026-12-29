@@ -16,7 +16,7 @@
 
 use core::fmt;
 
-use crate::codec::{Decode, Encode, Error, ErrorKind, Reader, Result, Writer};
+use crate::codec::{Decode, Encode, Reader, Result, Writer};
 
 /// The medium an object measures — OBIS value group A.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,22 +154,24 @@ impl Obis {
 
     /// True for a code in a manufacturer-specific range.
     ///
-    /// Blue Book Part 1 reserves `C` in 128..=199 and `D`/`E` in 128..=254 for
-    /// manufacturers; a client should not attach standard semantics to one.
+    /// Blue Book Part 1 reserves B in 128..=199, C in 128..=199 and 240, and D, E and F in
+    /// 128..=254. Do not attach standard semantics to such a code.
     #[must_use]
     pub const fn is_manufacturer_specific(&self) -> bool {
-        (self.0[2] >= 128 && self.0[2] <= 199)
-            || (self.0[3] >= 128 && self.0[3] <= 254)
-            || (self.0[4] >= 128 && self.0[4] <= 254)
+        let [_, b, c, d, e, f] = self.0;
+        matches!(b, 128..=199)
+            || matches!(c, 128..=199 | 240)
+            || matches!(d, 128..=254)
+            || matches!(e, 128..=254)
+            || matches!(f, 128..=254)
     }
 
     /// Parse the textual notation.
     ///
     /// Accepts `A-B:C.D.E*F`, `A-B:C.D.E` (F defaults to 255) and the reduced `C.D.E`
     /// used by IEC 62056-21 and the P1 port (A defaults to 1, B and E to 0, F to 255).
-    /// Separators are accepted liberally — `.`, `-`, `:` and `*` all delimit — because
-    /// meter documentation is not consistent about them, but the *number* of groups is
-    /// not: three or six, never four or five.
+    /// Any of `.`, `-`, `:`, `*` and `&` separates two groups, because meter documentation
+    /// is not consistent about them. There must be three, five or six groups.
     pub fn parse(s: &str) -> core::result::Result<Self, ObisParseError> {
         let mut groups = [0u16; 6];
         let mut n = 0usize;
@@ -278,14 +280,6 @@ impl Encode for Obis {
 impl<'a> Decode<'a> for Obis {
     fn decode(r: &mut Reader<'a>) -> Result<Self> {
         Ok(Self(r.array::<6>()?))
-    }
-}
-
-impl Obis {
-    /// Read an OBIS code from an octet string that must be exactly six bytes.
-    pub fn from_octet_string(bytes: &[u8], offset: usize) -> Result<Self> {
-        let arr: [u8; 6] = bytes.try_into().map_err(|_| Error::new(ErrorKind::InvalidLength, offset))?;
-        Ok(Self(arr))
     }
 }
 
@@ -411,8 +405,22 @@ mod tests {
 
     #[test]
     fn manufacturer_ranges_are_recognised() {
-        assert!(Obis::new(1, 0, 128, 8, 0, 255).is_manufacturer_specific());
-        assert!(!Obis::new(1, 0, 1, 8, 0, 255).is_manufacturer_specific());
+        for (group, inside, outside) in [
+            (0, &[][..], &[128, 199, 240][..]),
+            (1, &[128, 199], &[127, 200, 255]),
+            (2, &[128, 199, 240], &[127, 200, 239, 241, 255]),
+            (3, &[128, 254], &[127, 255]),
+            (4, &[128, 254], &[127, 255]),
+            (5, &[128, 254], &[127, 255]),
+        ] {
+            for (values, expected) in [(inside, true), (outside, false)] {
+                for v in values {
+                    let mut o = Obis::new(1, 0, 1, 8, 0, 255);
+                    o.0[group] = *v;
+                    assert_eq!(o.is_manufacturer_specific(), expected, "{o:?}");
+                }
+            }
+        }
     }
 
     #[test]

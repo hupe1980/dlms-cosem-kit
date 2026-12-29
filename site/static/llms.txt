@@ -1,0 +1,20 @@
+# dlms-cosem-kit
+
+> Rust library for DLMS/COSEM (IEC 62056), the protocol of smart meters: client, server, push receiver and codec. Sans-I/O and no_std, with a blocking client for std. License: MIT OR Apache-2.0.
+
+## Guides
+
+- [Getting started](https://hupe1980.github.io/dlms-cosem-kit/docs/getting-started/): install, run the simulator, read a register
+- [Cookbook](https://hupe1980.github.io/dlms-cosem-kit/docs/cookbook/): tested recipes for profiles, pushes, ciphered associations, servers and P1
+- [Security](https://hupe1980.github.io/dlms-cosem-kit/docs/security/): keys, invocation counters, replay protection
+- [Services](https://hupe1980.github.io/dlms-cosem-kit/docs/services/): GET, SET, ACTION, ACCESS, lists and block transfer
+- [Transports](https://hupe1980.github.io/dlms-cosem-kit/docs/transports/): HDLC, TCP/UDP wrapper, M-Bus, P1
+- [Embedded](https://hupe1980.github.io/dlms-cosem-kit/docs/embedded/): builds without std or an allocator
+- [Hosting a meter](https://hupe1980.github.io/dlms-cosem-kit/docs/hosting-a-meter/): the ObjectStore trait and the server
+- [Support](https://hupe1980.github.io/dlms-cosem-kit/docs/status/): what is supported, what tests show, limits
+
+## Reference
+
+- [Rust API](https://docs.rs/dlms-cosem-kit)
+- [Source](https://github.com/hupe1980/dlms-cosem-kit)
+- [Changelog](https://github.com/hupe1980/dlms-cosem-kit/blob/main/CHANGELOG.md)

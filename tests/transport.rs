@@ -12,7 +12,6 @@ use dlms_cosem_kit::security::{FixedRandom, KeyRing, RustCryptoProvider};
 use dlms_cosem_kit::server::{Server, ServerConfig};
 use dlms_cosem_kit::transport::hdlc::{
     self, Address, Control, Found, Frame, Framer, LLC_REQUEST, LLC_RESPONSE, Parameters, Reassembler,
-    Segmenter,
 };
 use dlms_cosem_kit::transport::wrapper::{DEFAULT_PORT, StreamReassembler, Wpdu};
 use dlms_cosem_kit::xdlms::AttributeDescriptor;
@@ -25,13 +24,15 @@ fn pair() -> (Client, Meter) {
     (
         ClientSession::new(
             ClientConfig::default(),
-            RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-        ),
+            RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+        )
+        .unwrap(),
         Server::new(
             ServerConfig::default(),
             TestMeter::default(),
-            RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-        ),
+            RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+        )
+        .unwrap(),
     )
 }
 
@@ -45,7 +46,7 @@ struct Link {
 
 impl Link {
     fn new() -> Self {
-        Self { client: Address::client(0x10), server: Address::server(1, 17), ns: 0, nr: 0 }
+        Self { client: Address::client(0x10).unwrap(), server: Address::server(1, 17).unwrap(), ns: 0, nr: 0 }
     }
 
     /// Wrap an APDU as an information frame with the LLC header a client sends.
@@ -88,10 +89,10 @@ impl Link {
 /// Strip the frame and the LLC header, returning the APDU.
 fn unwrap_frame(bytes: &[u8], expect_llc: [u8; 3]) -> Vec<u8> {
     let mut framer = Framer::new();
-    let Found::Frame { frame, consumed } = framer.next_frame(bytes).unwrap() else {
+    let Found::Frame { frame, consumed } = framer.next_frame(bytes) else {
         panic!("a complete frame");
     };
-    assert_eq!(consumed, bytes.len(), "the frame used the whole buffer");
+    assert_eq!(consumed, bytes.len() - 1, "all but the closing flag, which may open the next frame");
     assert_eq!(&frame.information[..3], &expect_llc, "the LLC header names the direction");
     frame.information[3..].to_vec()
 }
@@ -216,10 +217,10 @@ fn an_hdlc_link_recovers_from_a_burst_of_noise_between_frames() {
     noisy.extend_from_slice(&wire[..n]);
 
     let mut framer = Framer::new();
-    let Found::Frame { frame, .. } = framer.next_frame(&noisy).unwrap() else {
+    let Found::Frame { frame, .. } = framer.next_frame(&noisy) else {
         panic!("the real frame was not found behind the noise");
     };
-    assert!(framer.discarded() >= 5, "and the noise was counted");
+    assert_eq!(framer.discarded(), 3, "and the noise was counted, flags aside");
     let m = server.handle(&frame.information[3..], &mut apdu).unwrap();
     assert!(m > 0);
 }
@@ -243,17 +244,19 @@ fn a_load_profile_crosses_a_segmented_hdlc_link() {
                 .difference(dlms_cosem_kit::xdlms::Conformance::GENERAL_BLOCK_TRANSFER),
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let mut server: Server<TestMeter, RustCryptoProvider<FixedRandom>, 4096> = Server::new(
         ServerConfig { max_pdu_size: 256, ..Default::default() },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
 
     const MAX_INFO: u16 = 128;
-    let client_addr = Address::client(0x10);
-    let server_addr = Address::server(1, 17);
+    let client_addr = Address::client(0x10).unwrap();
+    let server_addr = Address::server(1, 17).unwrap();
 
     /// Carry one APDU across the link and hand back what arrived, in whole frames.
     fn cross(
@@ -263,20 +266,18 @@ fn a_load_profile_crosses_a_segmented_hdlc_link() {
         source: Address,
         out: &mut [u8],
     ) -> (usize, usize) {
-        let mut lsdu = [0u8; 4096];
-        lsdu[..3].copy_from_slice(&llc);
-        lsdu[3..3 + apdu.len()].copy_from_slice(apdu);
-
-        let mut segmenter = Segmenter::new(&lsdu[..3 + apdu.len()], MAX_INFO).unwrap();
-        let mut wire = alloc_vec();
+        let lsdu = [&llc[..], apdu].concat();
+        let mut wire = Vec::new();
         let mut buf = [0u8; 256];
-        let mut ns = 0u8;
-        let mut frames = 0;
-        while let Some(n) = segmenter.next_frame(destination, source, ns, 0, &mut buf).unwrap() {
-            assert!(n <= usize::from(MAX_INFO) + 16, "a frame overran the link");
-            wire.extend_from_slice(&buf[..n]);
-            ns = (ns + 1) % 8;
-            frames += 1;
+        let segments = lsdu.chunks(usize::from(MAX_INFO));
+        let frames = segments.len();
+        for (i, information) in segments.enumerate() {
+            let last = i + 1 == frames;
+            let control = Control::I { ns: (i % 8) as u8, nr: 0, pf: last };
+            let frame = Frame { segmented: !last, destination, source, control, information };
+            let mut w = SliceWriter::new(&mut buf);
+            frame.encode(&mut w).unwrap();
+            wire.extend_from_slice(w.as_slice());
         }
 
         // The receiving side: find frames in the stream, reassemble the unit.
@@ -285,7 +286,7 @@ fn a_load_profile_crosses_a_segmented_hdlc_link() {
         let mut framer = Framer::new();
         let mut offset = 0;
         loop {
-            let Found::Frame { frame, consumed } = framer.next_frame(&wire[offset..]).unwrap() else {
+            let Found::Frame { frame, consumed } = framer.next_frame(&wire[offset..]) else {
                 panic!("a complete frame")
             };
             offset += consumed;
@@ -349,8 +350,4 @@ fn a_load_profile_crosses_a_segmented_hdlc_link() {
         let row = row.unwrap();
         assert_eq!(row.field(0).unwrap().as_u64(), Some(1_000_000 + i as u64));
     }
-}
-
-fn alloc_vec() -> Vec<u8> {
-    Vec::new()
 }

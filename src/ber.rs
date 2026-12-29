@@ -53,26 +53,7 @@ pub fn read_tlv<'a>(r: &mut Reader<'a>) -> Result<Tlv<'a>> {
     if tag & 0x1F == 0x1F {
         return Err(r.err_back(ErrorKind::InvalidTag(tag), 1));
     }
-    let first = r.u8()?;
-    let len = if first < 0x80 {
-        usize::from(first)
-    } else {
-        let n = usize::from(first & 0x7F);
-        if n == 0 || n > 4 {
-            // 0x80 is the indefinite form; more than four length bytes cannot describe
-            // anything this crate will hold.
-            return Err(r.err_back(ErrorKind::InvalidLength, 1));
-        }
-        let bytes = r.take(n)?;
-        let mut v = 0usize;
-        for b in bytes {
-            v = v
-                .checked_shl(8)
-                .and_then(|v| v.checked_add(usize::from(*b)))
-                .ok_or_else(|| r.err_back(ErrorKind::InvalidLength, n))?;
-        }
-        v
-    };
+    let len = r.length()?;
     let offset = r.offset();
     Ok(Tlv { tag, value: r.take(len)?, offset })
 }
@@ -86,30 +67,12 @@ pub fn iter_tlv(bytes: &[u8], base: usize) -> impl Iterator<Item = Result<Tlv<'_
 /// Write a tag, a length and the contents.
 pub fn write_tlv(w: &mut dyn Writer, tag: u8, value: &[u8]) -> Result<()> {
     w.write_u8(tag)?;
-    write_len(w, value.len())?;
-    w.write_bytes(value)
-}
-
-/// Write a BER definite length in the shortest form.
-pub fn write_len(w: &mut dyn Writer, len: usize) -> Result<()> {
-    if len < 0x80 {
-        return w.write_u8(len as u8);
-    }
-    let be = (len as u64).to_be_bytes();
-    let first = be.iter().position(|b| *b != 0).unwrap_or(7);
-    let n = 8 - first;
-    if n > 4 {
-        return Err(Error::new(ErrorKind::InvalidLength, w.written()));
-    }
-    w.write_u8(0x80 | n as u8)?;
-    w.write_bytes(&be[first..])
+    w.write_length_prefixed(value)
 }
 
 /// Write a constructed TLV whose contents are produced by `f`.
 ///
-/// The body is measured before it is written, so the length goes out in its shortest
-/// form with nothing to move afterwards. `f` therefore runs twice and must be
-/// deterministic — which every encoder here is, being a pure function of its input.
+/// `f` runs twice, first to measure the body, and must write the same bytes each time.
 pub fn write_constructed(
     w: &mut dyn Writer,
     tag: u8,
@@ -119,10 +82,12 @@ pub fn write_constructed(
     f(&mut counter)?;
     let len = counter.count();
     w.write_u8(tag)?;
-    write_len(w, len)?;
-    let before = w.written();
+    w.write_length(len)?;
+    let end = w.written().saturating_add(len);
     f(w)?;
-    debug_assert_eq!(w.written() - before, len, "encoder must be deterministic");
+    if w.written() != end {
+        return Err(Error::new(ErrorKind::InvalidLength, w.written()));
+    }
     Ok(())
 }
 

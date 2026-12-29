@@ -9,12 +9,11 @@ mod support;
 
 use std::collections::VecDeque;
 
-use dlms_cosem_kit::acse::AuthMechanism;
 use dlms_cosem_kit::axdr::Data;
 use dlms_cosem_kit::client::{AccessItem, AssociationStep, ClientConfig, ClientSession, Response};
 use dlms_cosem_kit::codec::ErrorKind;
 use dlms_cosem_kit::security::{
-    FixedRandom, KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
+    Authentication, FixedRandom, KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
 };
 use dlms_cosem_kit::server::{Server, ServerConfig};
 use dlms_cosem_kit::xdlms::{AttributeDescriptor, Conformance, DataAccessResult, GbtSender, ServiceError};
@@ -30,13 +29,13 @@ type Client = ClientSession<RustCryptoProvider<FixedRandom>, 4096>;
 type Meter<const N: usize> = Server<TestMeter, RustCryptoProvider<FixedRandom>, N>;
 
 fn provider(ring: KeyRing, seed: u8) -> RustCryptoProvider<FixedRandom> {
-    RustCryptoProvider::with_rng(ring, FixedRandom(seed))
+    RustCryptoProvider::new(ring, FixedRandom(seed), 0)
 }
 
 fn plain_pair<const N: usize>(client: ClientConfig, server: ServerConfig) -> (Client, Meter<N>) {
     (
-        ClientSession::new(client, provider(KeyRing::default(), 0xA1)),
-        Server::new(server, TestMeter::default(), provider(KeyRing::default(), 0xB2)),
+        ClientSession::new(client, provider(KeyRing::default(), 0xA1)).unwrap(),
+        Server::new(server, TestMeter::default(), provider(KeyRing::default(), 0xB2)).unwrap(),
     )
 }
 
@@ -46,23 +45,25 @@ fn ciphered_pair<const N: usize>(max_pdu: u16) -> (Client, Meter<N>) {
         ClientSession::new(
             ClientConfig {
                 system_title: Some(CLIENT_TITLE),
-                mechanism: AuthMechanism::HighGmac,
+                authentication: Authentication::HighGmac,
                 security: policy,
                 max_pdu_size: max_pdu,
                 ..Default::default()
             },
             provider(KeyRing::new(GUEK, GAK), 0xA1),
-        ),
+        )
+        .unwrap(),
         Server::new(
             ServerConfig {
                 system_title: Some(SERVER_TITLE),
-                mechanism: AuthMechanism::HighGmac,
+                authentication: Authentication::HighGmac,
                 security: policy,
                 ..Default::default()
             },
             TestMeter::default(),
             provider(KeyRing::new(GUEK, GAK), 0xB2),
-        ),
+        )
+        .unwrap(),
     )
 }
 
@@ -214,7 +215,7 @@ fn a_window_of_four_costs_a_quarter_of_the_acknowledgements() {
     assert!(wire.acks <= blocks.div_ceil(4), "{} acks for {blocks} blocks", wire.acks);
 }
 
-/// 001-large-transfers-driver/SR-002: a client announcing 63 gets at most the server's
+/// A client announcing 63 gets at most the server's
 /// configured window per acknowledgement.
 #[test]
 fn a_client_window_is_clamped_to_the_servers() {
@@ -255,7 +256,7 @@ fn a_client_window_is_clamped_to_the_servers() {
     assert_eq!(burst_max, 3, "63 announced, 3 configured");
 }
 
-/// 001-large-transfers-driver/SR-003, SC-003: a block lost in the middle of a window is
+/// A block lost in the middle of a window is
 /// resent after the client acknowledges the last one it got in order, and the value is
 /// byte-identical.
 #[test]
@@ -308,7 +309,7 @@ fn a_dropped_block_is_retried_and_the_value_is_identical() {
     assert_eq!(threes, 2, "block 3 was sent exactly twice");
 }
 
-/// 001-large-transfers-driver/SR-004: in a ciphered association the protected reply
+/// In a ciphered association the protected reply
 /// crosses in blocks and verifies once, on the whole; a flipped byte in any block fails
 /// the tag after reassembly.
 #[test]
@@ -349,7 +350,7 @@ fn a_ciphered_reply_verifies_on_the_whole_and_a_flipped_byte_fails_it() {
     assert!(matches!(failure.kind, ErrorKind::BadTag), "{failure:?}");
 }
 
-/// 001-large-transfers-driver/SR-004: a plaintext response smuggled inside GBT blocks into a
+/// A plaintext response smuggled inside GBT blocks into a
 /// ciphered association is refused as the downgrade it is.
 #[test]
 fn a_plaintext_reply_inside_gbt_is_refused_in_a_ciphered_association() {
@@ -410,7 +411,7 @@ fn a_long_set_arriving_as_gbt_is_applied() {
     assert_eq!(server.store().image, image);
 }
 
-/// 001-large-transfers-driver/SR-005: a SET that arrives in blocks passes the same access
+/// A SET that arrives in blocks passes the same access
 /// check as one that does not.
 #[test]
 fn a_set_over_gbt_without_write_access_is_denied() {
@@ -432,7 +433,7 @@ fn a_set_over_gbt_without_write_access_is_denied() {
     assert_eq!(server.store().energy_wh, before, "the store was not written");
 }
 
-/// 001-large-transfers-driver/SR-001: a GBT request larger than the server's buffer is
+/// A GBT request larger than the server's buffer is
 /// refused by name, and the server answers the next request normally.
 #[test]
 fn an_oversize_gbt_request_is_refused_and_the_server_stays_usable() {
@@ -457,7 +458,7 @@ fn an_oversize_gbt_request_is_refused_and_the_server_stays_usable() {
     assert!(matches!(client.handle_response(&s[..m], &mut buf).unwrap(), Response::Data(_)));
 }
 
-/// 001-large-transfers-driver/SR-001: a client whose buffer is smaller than the reply
+/// A client whose buffer is smaller than the reply
 /// refuses it rather than growing anything.
 #[test]
 fn a_client_buffer_smaller_than_the_reply_refuses_it() {
@@ -491,7 +492,7 @@ fn a_client_buffer_smaller_than_the_reply_refuses_it() {
     assert!(!client.is_receiving_blocks(), "the transfer is abandoned");
 }
 
-/// 001-large-transfers-driver/SR-003: blocks answering an earlier request are not taken as
+/// Blocks answering an earlier request are not taken as
 /// the answer to the current one.
 #[test]
 fn blocks_for_an_abandoned_request_are_not_the_answer_to_the_next() {
@@ -517,7 +518,7 @@ fn blocks_for_an_abandoned_request_are_not_the_answer_to_the_next() {
             }
         }
     }
-    assert_eq!(result.unwrap().unwrap_err().kind, ErrorKind::UnexpectedMessage);
+    assert_eq!(result.unwrap().unwrap(), "Stale");
 }
 
 /// ACCESS has no block form of its own; GBT carries it like any other reply.
@@ -540,4 +541,52 @@ fn an_access_reply_too_large_for_one_apdu_crosses_as_gbt() {
     });
     assert_eq!(count, PROFILE_ROWS);
     assert!(wire.from_server.len() > 1);
+}
+
+/// Some clients set the last-block flag on an acknowledgement. The bytes are control 0x81,
+/// block 2, acknowledging 1, no data.
+#[test]
+fn an_acknowledgement_with_the_last_block_flag_continues_the_transfer() {
+    for control in [0x01, 0x81] {
+        let (mut client, mut server) = plain_pair::<4096>(
+            ClientConfig { max_pdu_size: 256, ..Default::default() },
+            ServerConfig::default(),
+        );
+        associate(&mut client, &mut server);
+        let mut req = [0u8; 256];
+        let n = client.get_request(AttributeDescriptor::new(7, LOAD_PROFILE, 2), None, &mut req).unwrap();
+        let mut s = [0u8; 4096];
+        let m = server.handle(&req[..n], &mut s).unwrap();
+        assert_eq!(block_number(&s[..m]), Some(1));
+        let m = server.handle(&[0xE0, control, 0x00, 0x02, 0x00, 0x01, 0x00], &mut s).unwrap();
+        assert_eq!(block_number(&s[..m]), Some(2), "control {control:#04x}");
+    }
+}
+
+/// A client that did not hear the reply sends the end of its request again. The server
+/// answers with the same first block and does not end the transfer. The blocks are a
+/// get-request-normal for attribute 2 of the load profile, cut after eight bytes.
+#[test]
+fn a_resent_last_request_block_is_answered_again() {
+    let (mut client, mut server) =
+        plain_pair::<4096>(ClientConfig { max_pdu_size: 256, ..Default::default() }, ServerConfig::default());
+    associate(&mut client, &mut server);
+    let first = [0xE0, 0x01, 0, 1, 0, 0, 8, 0xC0, 0x01, 0xC1, 0x00, 0x07, 1, 0, 99];
+    let last = [0xE0, 0x81, 0, 2, 0, 0, 5, 1, 0, 255, 0x02, 0x00];
+    let mut s = [0u8; 4096];
+    assert!(server.handle(&first, &mut s).unwrap() > 0, "an acknowledgement");
+    let m = server.handle(&last, &mut s).unwrap();
+    let answer = s[..m].to_vec();
+    assert_eq!(block_number(&answer), Some(1));
+    assert_eq!(answer[4..6], [0, 2], "it acknowledges the whole request");
+
+    // Resent as part of a streamed window, only the end of the window is answered.
+    let streamed = [0xE0, 0x41, 0, 2, 0, 0, 5, 1, 0, 255, 0x02, 0x00];
+    assert_eq!(server.handle(&streamed, &mut s), Ok(0));
+    let m = server.handle(&last, &mut s).unwrap();
+    assert_eq!(s[..m], answer);
+
+    // And the transfer goes on from there.
+    let m = server.handle(&[0xE0, 0x01, 0, 0, 0, 1, 0], &mut s).unwrap();
+    assert_eq!(block_number(&s[..m]), Some(2));
 }

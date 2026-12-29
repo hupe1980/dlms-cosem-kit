@@ -1,40 +1,19 @@
-//! Read a P1 telegram — the customer interface on a Dutch or Belgian meter.
+//! Read a P1 telegram, the customer interface of Dutch and Belgian meters.
 //!
 //! ```sh
 //! cargo run --example p1                       # a built-in telegram
-//! cat capture.txt | cargo run --example p1      # your own, or a live port
+//! cat capture.txt | cargo run --example p1     # your own, or a live port
 //! ```
 //!
-//! On a real installation the port emits one telegram a second at 115200 8N1, so in
-//! production the loop below reads from a serial device instead of standard input and
-//! never exits. Nothing else changes: `TelegramReader` works on a stream, resynchronises
-//! after noise, and tells the caller how many leading bytes it may throw away — which is
-//! the only thing keeping a receive buffer bounded when a connector is loose.
-//!
-//! Two details in here are the ones that cost people an afternoon:
-//!
-//! * `123456.789*kWh` is decoded as **123 456 789 Wh exactly**. The SI prefix and the
-//!   decimal point both become the scaler and the mantissa stays an integer, because a
-//!   reading a billing system will subtract from next month's must not go through an
-//!   `f64` on the way in.
-//! * A timestamp's trailing `S`/`W` says which of the local zone's two offsets applied.
-//!   It is **not** a UTC offset, so the decoded value reports none rather than inventing
-//!   `+0100` — a fabricated offset cannot be taken back later.
+//! `123456.789*kWh` becomes exactly 123 456 789 Wh. The `S` or `W` of a timestamp says whether it was
+//! summer time; it is not a UTC offset, so none is reported.
 
 use std::io::Read;
 
 use dlms_cosem_kit::obis::Obis;
 use dlms_cosem_kit::transport::p1::{Found, TelegramReader, crc16};
 
-/// The example telegram from the DSMR 5.0.2 companion standard, with a checksum this
-/// crate computes.
-///
-/// The standard prints its own CRC alongside this telegram; that value cannot be
-/// reproduced from the printed characters, because the document is a word-processor
-/// rendering and its line breaks are not the telegram's. So the *algorithm* is checked
-/// against CRC-16/ARC's published check value in the test suite, and the telegram here
-/// exercises the grammar. Quoting a CRC and adjusting the text until it matched would
-/// have proved only that the text had been adjusted.
+/// The example telegram of DSMR 5.0.2. Its checksum is computed below.
 const SAMPLE_BODY: &str = concat!(
     "/ISk5\\2MT382-1000\r\n",
     "\r\n",
@@ -70,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut telegrams = 0usize;
 
     loop {
-        match reader.next_telegram(&buffered[at..])? {
+        match reader.next_telegram(&buffered[at..]) {
             Found::Telegram { telegram, consumed } => {
                 telegrams += 1;
                 at += consumed;
@@ -81,10 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     print!("  {:<18}", line.obis.to_string());
 
                     // A value is not always a number, so it is converted by name.
-                    if let Some(v) = line.as_scaled() {
+                    if let Some(v) = line.scaled(0) {
                         // Exact: an integer and a power of ten, never a float.
                         println!("{} x 10^{} {}", v.value, v.scaler, v.unit);
-                    } else if let Some(t) = line.as_timestamp() {
+                    } else if let Some(t) = line.timestamp(0) {
                         println!(
                             "{:04}-{:02}-{:02} {:02}:{:02}:{:02} ({})",
                             t.year,
@@ -111,11 +90,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // A gas meter reports through the electricity meter, and its reading is
-                // the *second* value on the line: a parser that only ever looks at the
-                // first reports a gas meter that reads zero.
-                if let Some(gas) = telegram.get(Obis::new(0, 1, 24, 2, 1, 255)) {
-                    println!("\n  gas: {} at {}", gas.value(1).unwrap_or("?"), gas.value(0).unwrap_or("?"));
+                // A gas meter reports through the electricity meter: 24.2.1, or 24.3.0
+                // from a DSMR 3 meter.
+                for (d, e) in [(2, 1), (3, 0)] {
+                    let gas = telegram.get(Obis::new(0, 1, 24, d, e, 255));
+                    if let Some((time, volume)) = gas.and_then(|line| line.device_reading()) {
+                        println!(
+                            "\n  gas: {} x 10^{} {} at {:02}:{:02}",
+                            volume.value, volume.scaler, volume.unit, time.hour, time.minute
+                        );
+                    }
                 }
             }
             Found::Incomplete { discard } => {

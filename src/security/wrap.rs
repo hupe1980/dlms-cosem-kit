@@ -1,24 +1,15 @@
 //! Putting protection on an APDU and taking it off again.
 //!
-//! Both engines do exactly this and they must do it identically, so it is written once.
-//! The client and the server differ in whose system title is whose and in what they do
-//! afterwards; the wrapping itself does not differ at all, and when it was written twice
-//! the two copies drifted — one of them protected the `InitiateRequest` with the
-//! dedicated key it was carrying, which is a key the peer cannot have yet.
+//! Used by both engines, in three forms:
 //!
-//! Three forms exist and the choice between them is not a preference:
-//!
-//! * **`glo-`/`ded-`** — the ordinary form. Available only for the services that have a
-//!   ciphered tag: GET, SET, ACTION, the notifications, and the short-name services.
-//! * **`general-glo-ciphering`/`general-ded-ciphering`** — wraps *any* APDU and carries
-//!   the sender's system title in the clear. This is the only way to protect an
-//!   `access-request`, an `access-response` or an `exception-response`, none of which
-//!   has a ciphered tag of its own. It costs the `general-protection` conformance bit.
-//! * **plain** — for the APDUs that precede the association, and for the ones a peer may
-//!   legitimately send unprotected.
+//! * **`glo-`/`ded-`**: for services with a ciphered tag of their own.
+//! * **`general-glo-ciphering`/`general-ded-ciphering`**: wraps any APDU and carries the
+//!   sender's title in the clear. The only form for ACCESS and exception responses. It needs
+//!   the `general-protection` conformance bit.
+//! * **plain**: before the association, and where the peer may send unprotected.
 
 use crate::codec::{Decode, Error, ErrorKind, Reader, Result, SliceWriter, Writer};
-use crate::xdlms::{ApduTag, CipheredService, GeneralCiphering, GeneralGloCiphering, KeyInfo, Protection};
+use crate::xdlms::{ApduTag, CipheredService, GeneralGloCiphering, Protection, SecurityControl};
 
 use super::counter::ReplayWindow;
 use super::keys::SystemTitle;
@@ -136,9 +127,6 @@ pub(crate) fn protect_apdu<P: CryptoProvider>(
 
 /// Everything the wrapper needs about the message coming in.
 pub(crate) struct Incoming<'a> {
-    /// This end's own system title, when it has one. `general-ciphering` names its
-    /// recipient, and a frame addressed to somebody else is not this end's to open.
-    pub local: Option<SystemTitle>,
     /// The peer's system title, once it is known. A `general-*-ciphering` APDU carries
     /// one; it must be the peer's, or the frame is somebody else's.
     pub peer: Option<SystemTitle>,
@@ -164,20 +152,24 @@ enum Parsed<'a> {
 /// The invocation counter is checked against `replay` **before** any cryptography and
 /// recorded **after** the tag verifies. That order is the whole control: the other one
 /// lets a single forged frame with a high counter lock the real peer out permanently.
+///
+/// Also returns the protection it arrived under, which may be stronger than the policy and
+/// is what the access rights of an object are checked against.
 pub(crate) fn unprotect_apdu<'b, P: CryptoProvider>(
     protector: &Protector<P>,
     ctx: &Incoming<'_>,
     replay: &mut ReplayWindow,
     apdu: &[u8],
     buf: &'b mut [u8],
-) -> Result<&'b [u8]> {
+) -> Result<(&'b [u8], SecurityControl)> {
     match parse_header(ctx, apdu)? {
         Parsed::Plain => {
             let n = apdu.len();
             buf.get_mut(..n)
                 .ok_or_else(|| Error::new(ErrorKind::BufferTooSmall { needed: n }, 0))?
                 .copy_from_slice(apdu);
-            buf.get(..n).ok_or_else(|| Error::new(ErrorKind::InvalidLength, 0))
+            let plain = buf.get(..n).ok_or_else(|| Error::new(ErrorKind::InvalidLength, 0))?;
+            Ok((plain, SecurityControl(0)))
         }
         Parsed::Ciphered { policy, expect_tag, ciphered } => {
             let n = ciphered.payload.len();
@@ -187,7 +179,8 @@ pub(crate) fn unprotect_apdu<'b, P: CryptoProvider>(
             let control = ciphered.security_control;
             let counter = ciphered.invocation_counter;
             let len = decrypt_front(protector, ctx, replay, policy, expect_tag, control, counter, n, buf)?;
-            buf.get(..len).ok_or_else(|| Error::new(ErrorKind::InvalidLength, 0))
+            let plain = buf.get(..len).ok_or_else(|| Error::new(ErrorKind::InvalidLength, 0))?;
+            Ok((plain, control))
         }
     }
 }
@@ -238,6 +231,13 @@ fn parse_header<'a>(ctx: &Incoming<'_>, apdu: &'a [u8]) -> Result<Parsed<'a>> {
     let mut r = Reader::new(apdu);
     r.skip(1)?;
 
+    // An association without protection has agreed on no key, so nothing ciphered belongs in it.
+    let ciphered = matches!(tag, ApduTag::GeneralGloCiphering | ApduTag::GeneralDedCiphering)
+        || tag.unprotect().is_some();
+    if ciphered && ctx.policy.is_none() {
+        return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+    }
+
     // Which of the three forms is this, and what does it say about itself?
     let (policy, expect_tag, ciphered) = match tag {
         ApduTag::GeneralGloCiphering | ApduTag::GeneralDedCiphering => {
@@ -257,59 +257,12 @@ fn parse_header<'a>(ctx: &Incoming<'_>, apdu: &'a [u8]) -> Result<Parsed<'a>> {
             }
             (ctx.policy, None, g.ciphered)
         }
-        // `general-ciphering` names both ends and carries its own key information. Its
-        // *content* is protected exactly as `general-glo-ciphering`'s is — the same
-        // nonce, the same additional data — so the identified-key form is openable with
-        // nothing this crate lacks, and it is the form a peer uses when it wants to name
-        // the recipient. The wrapped and agreed forms deliver a key with the message and
-        // need suite 1's or suite 2's asymmetric half; they are refused by name.
+        // `general-ciphering` delivers or names its own key. Not implemented, and named here
+        // so a caller can tell it from a peer that dropped its protection.
         ApduTag::GeneralCiphering => {
-            let g = GeneralCiphering::decode(&mut r)?;
-            // Every field of this header travels in the clear and outside the tag, so
-            // each is a hint rather than a statement. The two identities are still
-            // *checked*, because opening a frame addressed elsewhere is work this end
-            // should not do and a plaintext this end should not hold — the GCM tag is
-            // what proves who sent it.
-            if let Some(peer) = ctx.peer {
-                if g.originator_system_title != peer.as_bytes() {
-                    return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-                }
-            }
-            if let Some(local) = ctx.local {
-                // Empty means "not stated", which the standard allows; anything else
-                // must be us.
-                if !g.recipient_system_title.is_empty() && g.recipient_system_title != local.as_bytes() {
-                    return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-                }
-            }
-            // Which key opens it is this end's decision, as everywhere else (D50). An
-            // absent key-info means the association's own key set; an identified key
-            // must *name* that same key set rather than choose a different one.
-            match g.key_info {
-                None => {}
-                Some(KeyInfo::Identified { key_id }) if Some(key_id) == ctx.policy.key_usage().key_id() => {}
-                Some(KeyInfo::Identified { .. }) => {
-                    return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-                }
-                // A key delivered with the message, wrapped under a key-encrypting key
-                // or derived by agreement. Both are suite 1 and 2 work.
-                Some(KeyInfo::Wrapped { .. } | KeyInfo::Agreed { .. }) => {
-                    return Err(Error::new(ErrorKind::Unsupported, 0));
-                }
-            }
-            // There is no `general-ded-ciphering` equivalent here: the key is named by
-            // key-info, so an association on the dedicated key set cannot be addressed
-            // this way and a frame that tries is refused rather than opened globally.
-            if ctx.policy.dedicated() {
-                return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-            }
-            (ctx.policy, None, g.ciphered)
+            return Err(Error::new(ErrorKind::Unsupported, 0));
         }
-        // An ECDSA signature over the APDU, which needs suite 1's or suite 2's
-        // asymmetric half. Named here rather than left to fall through to the
-        // unprotected branch, where the answer would be `UnexpectedMessage` and a caller
-        // could not tell "this peer speaks a wrapper we do not" from "this peer
-        // downgraded to plaintext".
+        // An ECDSA signature, which needs suite 1 or 2's asymmetric half.
         ApduTag::GeneralSigning => {
             return Err(Error::new(ErrorKind::Unsupported, 0));
         }
@@ -322,13 +275,7 @@ fn parse_header<'a>(ctx: &Incoming<'_>, apdu: &'a [u8]) -> Result<Parsed<'a>> {
                 }
                 return Ok(Parsed::Plain);
             };
-            // The `glo-`/`ded-` tag names a key set, and after the handshake both ends
-            // have agreed which one that is. A frame naming the other one is refused for
-            // the same reason a frame naming the broadcast key set is: which key opens a
-            // message is not the sender's to choose (D50). It also catches the honest
-            // version of the same fault — one end switching to the dedicated key and the
-            // other not — at the first message rather than as a tag failure with nothing
-            // to point at.
+            // Both ends agreed on the key set; a frame does not get to choose another.
             let dedicated = protection == Protection::Dedicated;
             if dedicated != ctx.policy.dedicated() {
                 return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
@@ -348,7 +295,7 @@ fn decrypt_front<P: CryptoProvider>(
     replay: &mut ReplayWindow,
     policy: SecurityPolicy,
     expect_tag: Option<ApduTag>,
-    control: crate::xdlms::SecurityControl,
+    control: SecurityControl,
     counter: u32,
     n: usize,
     buf: &mut [u8],

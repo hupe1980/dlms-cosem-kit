@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "How to read a meter, host one, secure an association and build for a microcontroller with dlms-cosem-kit — the DLMS/COSEM stack for Rust."
+description = "Guides for dlms-cosem-kit: read a smart meter, receive pushes, host a meter, secure an association and build for a microcontroller."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

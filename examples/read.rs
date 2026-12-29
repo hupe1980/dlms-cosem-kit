@@ -1,28 +1,23 @@
-//! Read a meter over TCP: associate, read some registers, pull a load profile, release.
+//! Read a meter over TCP: associate, read registers and a load profile, release.
 //!
 //! ```sh
 //! cargo run --example meter                 # in one shell
 //! cargo run --example read                  # in another
 //!
-//! cargo run --example meter -- --ciphered   # or the same pair, protected
+//! cargo run --example meter -- --ciphered   # the same pair, protected
 //! cargo run --example read  -- --ciphered
 //!
-//! cargo run --example read -- 10.0.0.5:4059 # or a real meter
+//! cargo run --example read -- 10.0.0.5:4059 # a real meter
 //! ```
-//!
-//! `Client` is the blocking driver over the sans-I/O `ClientSession` that
-//! `examples/association.rs` runs with no sockets at all. Association — high-level
-//! security included — block transfer and general block transfer happen inside it; what
-//! is left here is what to read.
 
-use dlms_cosem_kit::acse::AuthMechanism;
-use dlms_cosem_kit::client::{Client, ClientConfig, ClientError};
-use dlms_cosem_kit::cosem::{EntryDescriptor, ProfileBuffer};
+use dlms_cosem_kit::client::{Client, ClientConfig, ClientError, ProfileRange};
 use dlms_cosem_kit::obis::Obis;
-use dlms_cosem_kit::security::{KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle};
+use dlms_cosem_kit::security::{
+    Authentication, CryptoProvider, KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
+};
 use dlms_cosem_kit::transport::WrapperTransport;
 use dlms_cosem_kit::transport::wrapper::DEFAULT_PORT;
-use dlms_cosem_kit::xdlms::{AttributeDescriptor, MethodDescriptor};
+use dlms_cosem_kit::xdlms::{AttributeDescriptor, ExceptionResponse, MethodDescriptor};
 
 const GUEK: [u8; 16] =
     [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F];
@@ -45,14 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The wrapper ports are the service access points: 0x10 is the public client, 0x30
     // management; on the meter's side, 1 is the management logical device.
-    let link = WrapperTransport::connect(&addr, 0x10, 0x01)?;
+    let link = || WrapperTransport::connect(&addr, 0x10, 0x01);
     let config = if ciphered {
         ClientConfig {
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0),
-            // Restored from where the last run stored it — see the end of this file.
-            invocation_counter: 0,
             ..Default::default()
         }
     } else {
@@ -60,17 +53,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let keys = if ciphered { KeyRing::new(GUEK, GAK) } else { KeyRing::default() };
 
-    let mut meter: Client<_, _> = match Client::connect(link, config, RustCryptoProvider::os(keys)) {
-        Ok(m) => m,
-        // The refusal worth acting on: a stale invocation counter, with the value to use.
-        Err(ClientError::Exception(e)) if e.expected_invocation_counter.is_some() => {
-            return Err(format!(
-                "set ClientConfig::invocation_counter to {:?}",
-                e.expected_invocation_counter
-            )
-            .into());
+    // The second argument is the last invocation counter used. A real client restores it from
+    // where the last run stored it; see the end of this file.
+    let provider = RustCryptoProvider::os(keys, 0);
+
+    let mut meter: Client<_, _> = match Client::connect(link()?, config.clone(), &provider) {
+        // A stale counter: the meter names the value it expects. Anyone on the path can forge
+        // this answer, so a real client moves only a plausible distance.
+        Err(ClientError::Exception(ExceptionResponse {
+            expected_invocation_counter: Some(next), ..
+        })) => {
+            println!("the meter expects invocation counter {next}; moving to it");
+            provider.advance_counter_to(next)?;
+            Client::connect(link()?, config, &provider)?
         }
-        Err(e) => return Err(e.into()),
+        other => other?,
     };
     println!("associated with {addr}\n");
 
@@ -78,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (label, name) in
         [("import energy", ENERGY), ("export energy", ENERGY_EXPORT), ("active power", POWER)]
     {
-        println!("  {label:<16}{}", meter.read_scaled(3, name)?);
+        println!("  {label:<16}{}", meter.read_register(3, name)?);
     }
 
     // The clock and the breaker in one round trip; each item has its own result.
@@ -92,21 +89,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
 
-    // The whole load profile — far larger than one APDU, so it arrives in blocks. Narrow
-    // it at the meter with selective access when only part of it is wanted.
-    let profile = meter.get(AttributeDescriptor::new(7, PROFILE, 2))?;
-    let mut params = [0u8; 64];
-    let mut storage = [0u8; 128];
-    let first_two = meter.get_into(
-        AttributeDescriptor::new(7, PROFILE, 2),
-        Some(EntryDescriptor::entries(1, 2).to_selective_access(&mut params)?),
-        &mut storage,
-    )?;
-    println!(
-        "  load profile: {} rows; selected at the meter: {} rows\n",
-        profile.as_array().map_or(0, <[_]>::len),
-        ProfileBuffer::new(&first_two)?.len()
-    );
+    // The load profile with its columns, in one call. The whole of it is far larger than one
+    // APDU, so it arrives in blocks; `ProfileRange` narrows it at the meter.
+    let whole = meter.read_profile(PROFILE, ProfileRange::All)?;
+    let first = meter.read_profile(PROFILE, ProfileRange::Entries(1, 3))?;
+    println!("  load profile: {} rows; the first {}:", whole.rows.len(), first.rows.len());
+    let energy = first.column(ENERGY, 2).ok_or("the profile has no energy column")?;
+    for row in &first.rows {
+        let time = row.time.map_or("no time".to_string(), |t| t.to_string());
+        println!("    {time}  {} Wh", row.values[energy]);
+    }
+    println!();
 
     // An ACTION that changes something. Access rights are the meter's to enforce.
     match meter.action(MethodDescriptor::new(70, BREAKER, 1), None) {
@@ -116,10 +109,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The one rule the crate cannot enforce: store the counter before exiting, or the next
     // run repeats every nonce this one used under the same key.
-    let counter = meter.invocation_counter();
     meter.release()?;
     if ciphered {
-        println!("\npersist the invocation counter: {counter}");
+        println!("\npersist the invocation counter: {}", provider.last_counter());
     }
     Ok(())
 }

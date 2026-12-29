@@ -10,13 +10,13 @@
 
 mod support;
 
-use dlms_cosem_kit::acse::{AuthMechanism, Referencing};
+use dlms_cosem_kit::acse::Referencing;
 use dlms_cosem_kit::axdr::Data;
 use dlms_cosem_kit::client::{AssociationStep, ClientConfig, ClientSession, Response};
 use dlms_cosem_kit::codec::{Decode, ErrorKind};
 use dlms_cosem_kit::cosem::{ShortName, ShortNameTarget};
 use dlms_cosem_kit::security::{
-    FixedRandom, KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
+    Authentication, FixedRandom, KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
 };
 use dlms_cosem_kit::server::{AuditEvent, Server, ServerConfig};
 use dlms_cosem_kit::xdlms::{Conformance, DataAccessResult, ReadResult, VariableAccess, WriteResult};
@@ -43,13 +43,13 @@ fn conformance() -> Conformance {
 fn pair() -> (Client, Meter) {
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30,
             referencing: Referencing::ShortName,
             conformance: conformance(),
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig {
             referencing: Referencing::ShortName,
@@ -57,8 +57,9 @@ fn pair() -> (Client, Meter) {
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -69,28 +70,29 @@ fn ciphered_pair() -> (Client, Meter) {
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0);
     let client = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30,
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::low(b"12345678").unwrap(),
             security: policy,
             referencing: Referencing::ShortName,
             conformance: conformance() | Conformance::GENERAL_PROTECTION,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let server = Server::new(
         ServerConfig {
             system_title: Some(SERVER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::low(b"12345678").unwrap(),
             security: policy,
             referencing: Referencing::ShortName,
             conformance: conformance() | Conformance::GENERAL_PROTECTION,
             ..Default::default()
         },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     (client, server)
 }
 
@@ -286,8 +288,6 @@ fn writing_a_methods_short_name_invokes_it() {
 #[test]
 fn a_profile_larger_than_the_pdu_size_is_read_over_short_name_block_transfer() {
     let (mut client, mut server) = pair();
-    // A small PDU size on both sides, so the profile has to be blocked.
-    client.set_invocation_counter(0);
     associate(&mut client, &mut server);
 
     let mut c = [0u8; 2048];
@@ -322,7 +322,7 @@ fn a_profile_larger_than_the_pdu_size_is_read_over_short_name_block_transfer() {
     }
     assert!(blocks > 1, "more than one block, or the test proves nothing");
 
-    let value = Data::from_bytes_in(&storage[..gathered]).expect("the concatenation decodes");
+    let value = Data::from_bytes(&storage[..gathered]).expect("the concatenation decodes");
     assert_eq!(value.as_array().unwrap().len(), support::PROFILE_ROWS, "and it is the whole profile");
 }
 
@@ -338,13 +338,15 @@ fn the_referencing_mode_is_agreed_once_and_then_binding() {
             conformance: conformance(),
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+    )
+    .unwrap();
     let mut server: Meter = Server::new(
         ServerConfig { referencing: Referencing::LogicalName, ..Default::default() },
         TestMeter::default(),
-        RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xB2)),
-    );
+        RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xB2), 0),
+    )
+    .unwrap();
     assert!(
         matches!(associate(&mut client, &mut server), AssociationStep::Rejected { .. }),
         "a meter that names objects the other way must refuse"
@@ -354,8 +356,9 @@ fn the_referencing_mode_is_agreed_once_and_then_binding() {
     let (mut ln_client, _) = {
         let c = ClientSession::<_, 1024>::new(
             ClientConfig::default(),
-            RustCryptoProvider::with_rng(KeyRing::default(), FixedRandom(0xA1)),
-        );
+            RustCryptoProvider::new(KeyRing::default(), FixedRandom(0xA1), 0),
+        )
+        .unwrap();
         (c, ())
     };
     let mut out = [0u8; 128];

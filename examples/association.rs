@@ -1,26 +1,20 @@
-//! A whole ciphered association, client and server in one process, with no I/O at all.
+//! A whole ciphered association, client and server in one process, without I/O.
 //!
 //! ```sh
 //! cargo run --example association
 //! ```
 //!
-//! This is the crate's central claim made runnable. Both engines are sans-I/O: they build
-//! APDUs into buffers and consume APDUs out of buffers, and *moving the bytes* is the
-//! caller's job. Here the caller is a `move_bytes` call that copies one slice to another,
-//! which is why the whole exchange — four-pass high level security, a ciphered read, a
-//! write, a breaker operation, a release — finishes in microseconds and needs no meter,
-//! no socket and no network.
-//!
-//! The same two engines, unchanged, run over TCP in `examples/meter.rs` and
-//! `examples/read.rs`.
+//! Both engines build APDUs into buffers and read them from buffers. The caller moves the bytes:
+//! here with `move_bytes`, over TCP in `examples/meter.rs` and `examples/read.rs`.
 
-use dlms_cosem_kit::acse::AuthMechanism;
 use dlms_cosem_kit::axdr::{Data, DateTime};
 use dlms_cosem_kit::client::{AssociationStep, ClientConfig, ClientSession, Response};
 use dlms_cosem_kit::codec::{Encode, Writer};
 use dlms_cosem_kit::cosem::{AttributeAccess, MethodAccess};
 use dlms_cosem_kit::obis::Obis;
-use dlms_cosem_kit::security::{KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle};
+use dlms_cosem_kit::security::{
+    Authentication, CryptoProvider, KeyRing, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
+};
 use dlms_cosem_kit::server::{AuditEvent, ObjectStore, Server, ServerConfig, StoreResult};
 use dlms_cosem_kit::xdlms::{
     ActionResult, AttributeDescriptor, DataAccessResult, MethodDescriptor, SelectiveAccess,
@@ -137,19 +131,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the keys in their provider and nowhere else.
     let policy = SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0);
 
+    // The last argument of a provider is the last invocation counter it used. Zero is right
+    // exactly once per key; a real device restores the value printed at the end.
     let mut client: ClientSession<_> = ClientSession::new(
         ClientConfig {
-            client_sap: 0x30, // the management client
             system_title: Some(CLIENT_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
-            // Zero is right exactly once per key. A real client restores this from
-            // storage — see `client.invocation_counter()` at the end.
-            invocation_counter: 0,
             ..Default::default()
         },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), Rng),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), Rng(0xA0), 0),
+    )?;
 
     // `N` sizes the server's working buffers, and bounds the largest *value* a store can
     // produce — which is not the same limit as the PDU size, and is the one a load
@@ -157,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut meter: Server<_, _> = Server::new(
         ServerConfig {
             system_title: Some(METER_TITLE),
-            mechanism: AuthMechanism::HighGmac,
+            authentication: Authentication::HighGmac,
             security: policy,
             ..Default::default()
         },
@@ -166,8 +158,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             time: DateTime::from_civil(2026, 9, 6, 12, 0, 0, 120).expect("a real date"),
             breaker_closed: true,
         },
-        RustCryptoProvider::with_rng(KeyRing::new(GUEK, GAK), Rng),
-    );
+        RustCryptoProvider::new(KeyRing::new(GUEK, GAK), Rng(0xB0), 0),
+    )?;
 
     let mut request = [0u8; 1024];
     let mut wire = [0u8; 1024];
@@ -271,22 +263,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // leaks the authentication subkey rather than a single reading.
     println!("persist these, or the next run reuses a nonce:");
     println!("  client invocation counter: {}", client.invocation_counter());
-    println!("  meter  invocation counter: {}", meter.invocation_counter());
+    println!("  meter  invocation counter: {}", meter.provider().last_counter());
     Ok(())
 }
 
 /// Randomness is *injected*: a provider with no entropy source refuses to produce a high
 /// level security challenge rather than returning something predictable.
 ///
-/// This one is a counter, so the example prints the same bytes every run. Anywhere a
+/// This one counts up from a seed, so the example prints the same bytes every run. The two
+/// ends need different seeds: a challenge that comes back unchanged is refused. Anywhere a
 /// network can reach, use `RustCryptoProvider::os` (or the platform's hardware generator
-/// through `with_rng`).
-struct Rng;
+/// through `RustCryptoProvider::new`).
+struct Rng(u8);
 
 impl dlms_cosem_kit::security::RandomSource for Rng {
     fn fill(&self, out: &mut [u8]) -> dlms_cosem_kit::codec::Result<()> {
         for (i, b) in out.iter_mut().enumerate() {
-            *b = 0xA0u8.wrapping_add(i as u8);
+            *b = self.0.wrapping_add(i as u8);
         }
         Ok(())
     }

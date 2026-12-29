@@ -8,8 +8,7 @@
 
 use crate::codec::{Error, ErrorKind, Reader, Result, Writer};
 
-use super::data::{BitStr, Data, DataTag, MAX_DEPTH};
-use super::{Date, DateTime, Time};
+use super::data::{Data, DataTag, MAX_DEPTH};
 
 /// The shape of every element of a compact array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +81,17 @@ impl<'a> TypeDesc<'a> {
         Self::parse_at(r, depth).map(|_| ())
     }
 
+    /// What visiting one value of this shape costs, without the values inside it: one step,
+    /// and one for each description byte that has to be parsed again to go on.
+    const fn cost(&self) -> usize {
+        match self {
+            Self::Scalar(_) => 1,
+            Self::Array { elem: inner, .. } | Self::Structure { fields: inner, .. } => {
+                inner.len().saturating_add(1)
+            }
+        }
+    }
+
     /// The number of leaf values one element of this shape expands to.
     ///
     /// The count is checked at every step: a description may nest arrays of 65 535
@@ -140,16 +150,20 @@ pub struct CompactArray<'a> {
 }
 
 impl<'a> CompactArray<'a> {
-    /// The raw type description.
-    #[must_use]
-    pub const fn description_bytes(&self) -> &'a [u8] {
-        self.desc
-    }
-
     /// The raw contents.
     #[must_use]
     pub const fn contents(&self) -> &'a [u8] {
         self.contents
+    }
+
+    /// How many bytes the description and the contents take.
+    const fn encoded_len(&self) -> usize {
+        self.desc.len().saturating_add(self.contents.len())
+    }
+
+    /// A reader over the contents, reporting offsets in the frame.
+    pub(crate) fn contents_reader(&self) -> Reader<'a> {
+        Reader::with_base(self.contents, self.contents_base)
     }
 
     /// The parsed type description.
@@ -164,13 +178,16 @@ impl<'a> CompactArray<'a> {
 
     /// Visit every leaf value in order.
     ///
-    /// The visitor form is what a `no_std` build can offer without allocating an index:
-    /// the contents are walked once, and each leaf is handed over as it is decoded.
+    /// The contents are walked once and nothing is allocated.
+    ///
+    /// # Errors
+    /// [`ErrorKind::WorkExceeded`] when the description asks for far more values than the
+    /// contents have bytes. Some leaves may have been visited by then.
     pub fn for_each_leaf(&self, mut f: impl FnMut(CompactLeaf<'a>) -> Result<()>) -> Result<()> {
         let desc = self.description()?;
-        let mut contents = Reader::with_base(self.contents, self.contents_base);
+        let mut contents = self.contents_reader();
         let mut row = 0usize;
-        let mut budget = Budget::new();
+        let mut budget = Budget::new(self.encoded_len());
         while !contents.is_empty() {
             let before = contents.offset();
             let mut column = 0usize;
@@ -191,9 +208,9 @@ impl<'a> CompactArray<'a> {
     /// length. `O(n)` and allocation-free.
     pub fn row_count(&self) -> Result<usize> {
         let desc = self.description()?;
-        let mut contents = Reader::with_base(self.contents, self.contents_base);
+        let mut contents = self.contents_reader();
         let mut rows = 0;
-        let mut budget = Budget::new();
+        let mut budget = Budget::new(self.encoded_len());
         while !contents.is_empty() {
             let before = contents.offset();
             walk(&mut contents, &desc, self.depth, &mut budget, &mut |_| Ok(()))?;
@@ -227,55 +244,48 @@ impl<'a> CompactArray<'a> {
     }
 
     /// Expand into owned rows, preserving the nesting the description describes.
+    ///
+    /// # Errors
+    /// [`ErrorKind::WorkExceeded`] when the description asks for far more values than the
+    /// contents have bytes.
     #[cfg(feature = "alloc")]
     pub fn to_rows(&self) -> Result<alloc::vec::Vec<super::DataBuf>> {
+        self.rows_within(&mut Budget::new(self.encoded_len()))
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn rows_within(&self, budget: &mut Budget) -> Result<alloc::vec::Vec<super::DataBuf>> {
         let desc = self.description()?;
-        let mut contents = Reader::with_base(self.contents, self.contents_base);
+        let mut contents = self.contents_reader();
         let mut out = alloc::vec::Vec::new();
-        let mut budget = Budget::new();
         while !contents.is_empty() {
             let before = contents.offset();
-            out.push(build(&mut contents, &desc, self.depth, &mut budget)?);
+            out.push(build(&mut contents, &desc, self.depth, budget)?);
             ensure_progress(&contents, before)?;
         }
         Ok(out)
     }
 }
 
-/// The most values one compact array may expand to, counting every node of every row.
+/// The steps that remain for expanding one value.
 ///
-/// A type description *multiplies*: `array 7425 of array 285 of array 257 of structure
-/// {}` is fourteen bytes on the wire and half a billion steps to walk. Neither the depth
-/// bound nor [`TypeDesc::leaf_count`] catches it — the nesting is only four deep, and the
-/// leaf count is *zero*, because the innermost shape holds nothing. Zero leaves still
-/// costs 7425 × 285 × 257 iterations to discover.
-///
-/// So the walk carries a budget and spends one from it per node. The number is far above
-/// anything real: every leaf that carries data consumes at least one byte, so a genuine
-/// compact array cannot hold more values than its contents have bytes, and an APDU is
-/// bounded by the negotiated PDU size. Only `null-data` and `dont-care` are free, and a
-/// million of those is padding rather than a reading.
-pub const MAX_COMPACT_NODES: usize = 1 << 20;
-
-/// The remaining node budget for one walk of one compact array.
-///
-/// Held for the whole array rather than reset per row: the cost that matters is what
-/// decoding the value costs altogether, and a row is only cheap because there are many.
-struct Budget(usize);
+/// A type description multiplies, so its size says nothing about the work it asks for. One
+/// step is charged for each value produced and for each description byte read again. A value
+/// may take [`Budget::PER_BYTE`] steps for each byte it is encoded in; a real compact array
+/// takes about three. `null-data` is what can go beyond it, as it takes no bytes.
+pub(super) struct Budget(usize);
 
 impl Budget {
-    const fn new() -> Self {
-        Self(MAX_COMPACT_NODES)
+    const PER_BYTE: usize = 16;
+
+    /// The budget of one value that is `encoded_len` bytes long.
+    pub(super) const fn new(encoded_len: usize) -> Self {
+        Self(encoded_len.saturating_add(16).saturating_mul(Self::PER_BYTE))
     }
 
-    fn spend(&mut self, r: &Reader<'_>) -> Result<()> {
-        match self.0.checked_sub(1) {
-            Some(left) => {
-                self.0 = left;
-                Ok(())
-            }
-            None => Err(r.err(ErrorKind::WorkExceeded)),
-        }
+    pub(super) fn spend(&mut self, steps: usize, offset: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(steps).ok_or_else(|| Error::new(ErrorKind::WorkExceeded, offset))?;
+        Ok(())
     }
 }
 
@@ -293,47 +303,6 @@ fn ensure_progress(contents: &Reader<'_>, before: usize) -> Result<()> {
     Ok(())
 }
 
-/// Decode one leaf value that carries no tag of its own.
-fn leaf<'a>(r: &mut Reader<'a>, tag: DataTag) -> Result<Data<'a>> {
-    Ok(match tag {
-        DataTag::NullData => Data::Null,
-        DataTag::DontCare => Data::DontCare,
-        DataTag::Boolean => Data::Boolean(r.u8()? != 0),
-        DataTag::BitString => {
-            let bits = r.length()?;
-            let bytes = r.take(bits.div_ceil(8))?;
-            Data::BitString(BitStr::new(bits, bytes).map_err(|_| r.err(ErrorKind::InvalidLength))?)
-        }
-        DataTag::DoubleLong => Data::DoubleLong(r.i32()?),
-        DataTag::DoubleLongUnsigned => Data::DoubleLongUnsigned(r.u32()?),
-        DataTag::OctetString => Data::OctetString(r.length_prefixed()?),
-        DataTag::VisibleString => Data::VisibleString(r.length_prefixed()?),
-        DataTag::Utf8String => Data::Utf8String(r.length_prefixed()?),
-        DataTag::Bcd => Data::Bcd(r.i8()?),
-        DataTag::Integer => Data::Integer(r.i8()?),
-        DataTag::Long => Data::Long(r.i16()?),
-        DataTag::Unsigned => Data::Unsigned(r.u8()?),
-        DataTag::LongUnsigned => Data::LongUnsigned(r.u16()?),
-        DataTag::Long64 => Data::Long64(r.i64()?),
-        DataTag::Long64Unsigned => Data::Long64Unsigned(r.u64()?),
-        DataTag::Enum => Data::Enum(r.u8()?),
-        DataTag::Float32 => Data::Float32(f32::from_bits(r.u32()?)),
-        DataTag::Float64 => Data::Float64(f64::from_bits(r.u64()?)),
-        DataTag::DateTime => Data::DateTime(DateTime::from_bytes(r.array()?)),
-        DataTag::Date => Data::Date(Date::from_bytes(r.array()?)),
-        DataTag::Time => Data::Time(Time::from_bytes(r.array()?)),
-        DataTag::DeltaInteger => Data::DeltaInteger(r.i8()?),
-        DataTag::DeltaLong => Data::DeltaLong(r.i16()?),
-        DataTag::DeltaDoubleLong => Data::DeltaDoubleLong(r.i32()?),
-        DataTag::DeltaUnsigned => Data::DeltaUnsigned(r.u8()?),
-        DataTag::DeltaLongUnsigned => Data::DeltaLongUnsigned(r.u16()?),
-        DataTag::DeltaDoubleLongUnsigned => Data::DeltaDoubleLongUnsigned(r.u32()?),
-        DataTag::Array | DataTag::Structure | DataTag::CompactArray => {
-            return Err(r.err(ErrorKind::InvalidTag(tag.as_u8())));
-        }
-    })
-}
-
 fn walk<'a>(
     contents: &mut Reader<'a>,
     desc: &TypeDesc<'_>,
@@ -344,9 +313,9 @@ fn walk<'a>(
     if depth >= MAX_DEPTH {
         return Err(contents.err(ErrorKind::DepthExceeded));
     }
-    budget.spend(contents)?;
+    budget.spend(desc.cost(), contents.offset())?;
     match *desc {
-        TypeDesc::Scalar(tag) => f(leaf(contents, tag)?),
+        TypeDesc::Scalar(tag) => f(Data::decode_scalar(contents, tag)?),
         TypeDesc::Array { len, elem } => {
             let inner = TypeDesc::parse(&mut Reader::new(elem))?;
             for _ in 0..len {
@@ -376,14 +345,12 @@ fn build(
     if depth >= MAX_DEPTH {
         return Err(contents.err(ErrorKind::DepthExceeded));
     }
-    // Spent before the `with_capacity` below, which would otherwise reserve for a length
-    // taken straight off the wire.
-    budget.spend(contents)?;
+    budget.spend(desc.cost(), contents.offset())?;
     Ok(match *desc {
-        TypeDesc::Scalar(tag) => DataBuf::from_data(&leaf(contents, tag)?)?,
+        TypeDesc::Scalar(tag) => DataBuf::from_scalar(&Data::decode_scalar(contents, tag)?),
         TypeDesc::Array { len, elem } => {
             let inner = TypeDesc::parse(&mut Reader::new(elem))?;
-            let mut v = alloc::vec::Vec::with_capacity(usize::from(len).min(MAX_COMPACT_NODES));
+            let mut v = alloc::vec::Vec::new();
             for _ in 0..len {
                 v.push(build(contents, &inner, depth + 1, budget)?);
             }
@@ -391,7 +358,7 @@ fn build(
         }
         TypeDesc::Structure { count, fields } => {
             let mut dr = Reader::new(fields);
-            let mut v = alloc::vec::Vec::with_capacity(count.min(MAX_COMPACT_NODES));
+            let mut v = alloc::vec::Vec::new();
             for _ in 0..count {
                 let inner = TypeDesc::parse(&mut dr)?;
                 v.push(build(contents, &inner, depth + 1, budget)?);
@@ -401,16 +368,55 @@ fn build(
     })
 }
 
-impl<'a> CompactArray<'a> {
-    /// Build a compact array from an already-encoded description and contents.
-    ///
-    /// The two must agree; [`CompactArray::row_count`] is the cheap way to check.
-    pub fn from_parts(desc: &'a [u8], contents: &'a [u8]) -> Result<Self> {
-        let mut r = Reader::new(desc);
-        TypeDesc::skip(&mut r)?;
-        if !r.is_empty() {
-            return Err(Error::new(ErrorKind::InvalidLength, r.offset()));
-        }
-        Ok(Self { desc, contents, desc_base: 0, contents_base: 0, depth: 0 })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::Decode;
+
+    fn compact(bytes: &[u8]) -> CompactArray<'_> {
+        let Data::CompactArray(c) = Data::from_bytes(bytes).unwrap() else { panic!("not a compact array") };
+        c
+    }
+
+    /// `structure { array 65535 of structure { array 0 of structure { n nulls } }, unsigned }`:
+    /// no leaf before the last field, and `n` description bytes behind each element.
+    #[test]
+    fn reading_a_description_again_is_charged() {
+        const N: usize = 20_000;
+        let [_, _, hi, lo] = (N as u32).to_be_bytes();
+        let mut bytes = alloc::vec![19, 2, 2, 1, 0xFF, 0xFF, 2, 2, 1, 0, 0, 2, 0x82, hi, lo];
+        bytes.extend(core::iter::repeat_n(0u8, N));
+        bytes.extend([0, 17, 1, 1]);
+        assert_eq!(bytes.len(), 20_019);
+        let c = compact(&bytes);
+
+        // The steps are what is bounded, so count them.
+        let desc = c.description().unwrap();
+        let mut budget = Budget::new(c.encoded_len());
+        let allowed = budget.0;
+        assert!(allowed <= 17 * bytes.len());
+        let mut contents = Reader::new(c.contents);
+        let e = walk(&mut contents, &desc, 0, &mut budget, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WorkExceeded);
+
+        assert_eq!(c.row_count().unwrap_err().kind, ErrorKind::WorkExceeded);
+        assert_eq!(c.for_each_leaf(|_| Ok(())).unwrap_err().kind, ErrorKind::WorkExceeded);
+        #[cfg(feature = "alloc")]
+        assert_eq!(c.to_rows().unwrap_err().kind, ErrorKind::WorkExceeded);
+    }
+
+    #[test]
+    fn the_leaves_visited_are_bounded_by_the_encoded_size() {
+        // structure { array 65535 of null-data, unsigned }, one row.
+        let bytes = [19, 2, 2, 1, 0xFF, 0xFF, 0, 17, 1, 1];
+        let mut leaves = 0usize;
+        let e = compact(&bytes)
+            .for_each_leaf(|_| {
+                leaves += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WorkExceeded);
+        assert!(leaves <= 16 * (bytes.len() + 16), "{leaves} leaves from {} bytes", bytes.len());
     }
 }

@@ -9,6 +9,8 @@
 use core::fmt;
 
 /// Clock status flags carried by a date-time.
+///
+/// Each flag is false when the status is [`Self::NOT_SPECIFIED`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClockStatus(pub u8);
 
@@ -19,31 +21,36 @@ impl ClockStatus {
     /// The clock is not synchronised and its value must not be trusted.
     #[must_use]
     pub const fn invalid(self) -> bool {
-        self.0 & 0x01 != 0
+        self.has(0x01)
     }
 
     /// The clock may have drifted beyond the accepted tolerance.
     #[must_use]
     pub const fn doubtful(self) -> bool {
-        self.0 & 0x02 != 0
+        self.has(0x02)
     }
 
     /// The value comes from a different clock base than the meter's own.
     #[must_use]
     pub const fn different_clock_base(self) -> bool {
-        self.0 & 0x04 != 0
+        self.has(0x04)
     }
 
     /// The status bits themselves are unreliable.
     #[must_use]
     pub const fn invalid_clock_status(self) -> bool {
-        self.0 & 0x08 != 0
+        self.has(0x08)
     }
 
     /// Daylight saving is in effect, so the deviation includes the summer-time offset.
     #[must_use]
     pub const fn daylight_saving_active(self) -> bool {
-        self.0 & 0x80 != 0
+        self.has(0x80)
+    }
+
+    /// `NOT_SPECIFIED` has every bit set and says nothing about any of them.
+    const fn has(self, flag: u8) -> bool {
+        !self.is_not_specified() && self.0 & flag != 0
     }
 
     /// True when no status was given.
@@ -271,6 +278,23 @@ impl DateTime {
         })
     }
 
+    /// This time moved by `secs`, with deviation, status and hundredths kept.
+    ///
+    /// `None` when a field needed for the arithmetic is a wildcard or out of range.
+    pub(crate) fn moved_by(self, secs: i64) -> Option<Self> {
+        // The deviation is the same before and after, so it cancels out.
+        let local = Self { deviation: 0, ..self }.to_unix_seconds()?;
+        let moved = Self::from_unix_seconds(local.checked_add(secs)?)?;
+        let day_of_week = if self.day_of_week == 0xFF { 0xFF } else { moved.day_of_week };
+        Some(Self {
+            day_of_week,
+            hundredths: self.hundredths,
+            deviation: self.deviation,
+            status: self.status,
+            ..moved
+        })
+    }
+
     /// 0000-01-01T00:00:00Z, the earliest instant [`Self::from_unix_seconds`] accepts.
     pub const MIN_UNIX_SECONDS: i64 = -62_167_219_200;
 
@@ -460,6 +484,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_status_that_was_not_given_sets_no_flag() {
+        let flags = |s: ClockStatus| {
+            [
+                s.invalid(),
+                s.doubtful(),
+                s.different_clock_base(),
+                s.invalid_clock_status(),
+                s.daylight_saving_active(),
+            ]
+        };
+        assert_eq!(flags(ClockStatus::NOT_SPECIFIED), [false; 5]);
+        assert_eq!(flags(ClockStatus(0x8F)), [true; 5]);
+    }
+
+    #[test]
+    fn moving_a_time_keeps_what_is_not_the_time() {
+        let mut t = DateTime::from_civil(2024, 2, 28, 23, 45, 0, 60).unwrap();
+        t.status = ClockStatus(0x80);
+        let moved = t.moved_by(900).unwrap();
+        assert_eq!((moved.month, moved.day_of_month, moved.hour, moved.minute), (2, 29, 0, 0));
+        assert_eq!((moved.day_of_week, moved.deviation, moved.status), (4, -60, ClockStatus(0x80)));
+        assert_eq!(moved.moved_by(-900), Some(t));
+        assert_eq!(DateTime::WILDCARD.moved_by(900), None);
+        // Without a deviation it is still a local time.
+        t.deviation = DEVIATION_NOT_SPECIFIED;
+        assert_eq!(t.moved_by(900).unwrap().deviation, DEVIATION_NOT_SPECIFIED);
+    }
+
+    #[test]
     fn wire_form_round_trips_including_wildcards() {
         let raw = [0x07, 0xE9, 0x0C, 0x1F, 0xFF, 0x17, 0x3B, 0x3B, 0xFF, 0x00, 0x3C, 0x00];
         let dt = DateTime::from_bytes(raw);
@@ -471,7 +524,7 @@ mod tests {
         assert_eq!(dt.to_bytes(), raw);
     }
 
-    /// 003-checked-clock-and-links/SR-005: known answers and both endpoints.
+    /// Known answers and both endpoints.
     #[test]
     fn unix_seconds_become_a_concrete_utc_clock() {
         // Known answers: the epoch, one second before it, a leap day, both endpoints.
@@ -519,7 +572,6 @@ mod tests {
         }
     }
 
-    /// 003-checked-clock-and-links/SR-005
     #[test]
     fn from_civil_refuses_what_names_no_instant() {
         let ok = |y, mo, d, h, mi, s, off| DateTime::from_civil(y, mo, d, h, mi, s, off).is_some();

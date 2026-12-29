@@ -9,8 +9,8 @@ use core::fmt;
 
 /// A unit code from the Blue Book unit table.
 ///
-/// A newtype rather than an enum, so a unit this crate does not name still round-trips
-/// and still prints its numeric code instead of being lost.
+/// A unit this crate does not name still round-trips and prints its numeric code. The codes
+/// are derived from another implementation, not read from the Blue Book table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Unit(pub u8);
 
@@ -63,7 +63,7 @@ units! {
     17  CUBIC_METRE_PER_DAY         "m³/d"   "volume flux per day";
     18  CUBIC_METRE_PER_DAY_CORR    "m³/d"   "corrected volume flux per day";
     19  LITRE                       "l"      "volume";
-    20  KILOGRAM_PER_SECOND         "kg/s"   "mass flux";
+    20  KILOGRAM                    "kg"     "mass";
     21  NEWTON                      "N"      "force";
     22  NEWTON_METRE                "Nm"     "energy";
     23  PASCAL                      "Pa"     "pressure";
@@ -93,7 +93,7 @@ units! {
     47  APPARENT_ENERGY_METER_CONST "1/VAh"  "apparent energy meter constant";
     48  VOLT_SQUARED_HOUR           "V²h"    "volt-squared hours";
     49  AMPERE_SQUARED_HOUR         "A²h"    "ampere-squared hours";
-    50  KILOGRAM                    "kg"     "mass";
+    50  KILOGRAM_PER_SECOND         "kg/s"   "mass flux";
     51  SIEMENS                     "S"      "conductance";
     52  KELVIN                      "K"      "temperature";
     53  VOLT_SQUARED_HOUR_CONST     "1/(V²h)" "volt-squared hour meter constant";
@@ -107,6 +107,8 @@ units! {
     63  MASS_DENSITY                "g/m³"   "mass density";
     64  PASCAL_SECOND               "Pa s"   "dynamic viscosity";
     65  SPECIFIC_ENERGY             "J/kg"   "specific energy";
+    66  GRAM_PER_SQUARE_CENTIMETRE  "g/cm²"  "pressure";
+    67  ATMOSPHERE                  "atm"    "pressure";
     70  DBM                         "dBm"    "signal strength";
     71  DB_MICROVOLT                "dBµV"   "signal strength";
     72  DB                          "dB"     "logarithmic unit";
@@ -150,7 +152,12 @@ impl ScaledValue {
     pub fn to_f64(self) -> f64 {
         #[allow(clippy::cast_precision_loss)]
         let v = self.value as f64;
-        v * libm_pow10(self.scaler)
+        let mut power = 1.0f64;
+        for _ in 0..self.scaler.unsigned_abs() {
+            power *= 10.0;
+        }
+        // One division rounds once. A power below one is itself already rounded.
+        if self.scaler < 0 { v / power } else { v * power }
     }
 
     /// The value rescaled to a different exponent, exactly, or `None` when that would
@@ -185,20 +192,6 @@ impl ScaledValue {
     }
 }
 
-fn libm_pow10(e: i8) -> f64 {
-    let mut v = 1.0f64;
-    if e >= 0 {
-        for _ in 0..e {
-            v *= 10.0;
-        }
-    } else {
-        for _ in 0..(-i16::from(e)) {
-            v /= 10.0;
-        }
-    }
-    v
-}
-
 impl fmt::Display for ScaledValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Print exactly: shift the decimal point rather than going through a float.
@@ -211,7 +204,7 @@ impl fmt::Display for ScaledValue {
             0 => write!(f, "{mag}")?,
             s if s > 0 => {
                 write!(f, "{mag}")?;
-                for _ in 0..s {
+                for _ in 0..if mag == 0 { 0 } else { s } {
                     f.write_str("0")?;
                 }
             }
@@ -262,6 +255,7 @@ mod tests {
             assert_eq!(ScaledValue::new(-5, 0, Unit::WATT).to_string(), "-5 W");
             assert_eq!(ScaledValue::new(7, 3, Unit::WATT).to_string(), "7000 W");
             assert_eq!(ScaledValue::new(1, -2, Unit::NO_UNIT).to_string(), "0.01");
+            assert_eq!(ScaledValue::new(0, 3, Unit::WATT).to_string(), "0 W");
         }
     }
 
@@ -277,5 +271,15 @@ mod tests {
     fn to_f64_is_display_only() {
         let v = ScaledValue::new(12_345, -3, Unit::WATT_HOUR);
         assert!((v.to_f64() - 12.345).abs() < 1e-9);
+        for (value, scaler, nearest) in [(3, -1, 0.3f64), (7, -3, 0.007), (12_345, 2, 1_234_500.0)] {
+            let got = ScaledValue::new(value, scaler, Unit::NO_UNIT).to_f64();
+            assert_eq!(got.to_bits(), nearest.to_bits(), "{value}e{scaler}");
+        }
+    }
+
+    #[test]
+    fn mass_is_code_20_and_mass_flux_code_50() {
+        assert_eq!((Unit(20).symbol(), Unit::KILOGRAM.0), (Some("kg"), 20));
+        assert_eq!((Unit(50).symbol(), Unit::KILOGRAM_PER_SECOND.0), (Some("kg/s"), 50));
     }
 }

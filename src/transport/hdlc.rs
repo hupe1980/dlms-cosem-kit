@@ -5,9 +5,10 @@
 //! header check sequence when there is an information field, and a frame check sequence
 //! over everything.
 //!
-//! The decoder is built to resynchronise. A serial link delivers noise, half frames and
-//! echoes of what was just transmitted, so [`Framer`] scans for a flag, validates, and
-//! on failure discards to the next flag rather than giving up on the link.
+//! [`Framer`] finds frames in a byte stream and skips noise. [`Connection`] is the link:
+//! the SNRM/UA handshake, sequence numbers, the window, and recovery from lost frames.
+//! Neither has a clock; a silent peer is the caller's to notice, and [`Connection::poll`]
+//! is what to send then.
 
 use crate::codec::{Encode, Error, ErrorKind, Reader, Result, Writer};
 
@@ -25,14 +26,17 @@ pub const LLC_RESPONSE: [u8; 3] = [0xE6, 0xE7, 0x00];
 /// `0xFFFF`, final complement, transmitted least significant byte first.
 #[must_use]
 pub fn fcs16(data: &[u8]) -> u16 {
-    let mut fcs: u16 = 0xFFFF;
+    !crc_update(0xFFFF, data)
+}
+
+fn crc_update(mut fcs: u16, data: &[u8]) -> u16 {
     for b in data {
         fcs ^= u16::from(*b);
         for _ in 0..8 {
             fcs = if fcs & 1 != 0 { (fcs >> 1) ^ 0x8408 } else { fcs >> 1 };
         }
     }
-    !fcs
+    fcs
 }
 
 /// An HDLC address: one, two or four bytes, each byte carrying seven bits and the last
@@ -65,21 +69,40 @@ impl Address {
     pub const MANAGEMENT_LOGICAL_DEVICE: Self = Self::Single(1);
 
     /// A client SAP. 0x10 is the public client, 0x20 a meter reader, 0x30 management.
-    #[must_use]
-    pub const fn client(sap: u8) -> Self {
-        Self::Single(sap)
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidValue`] when `sap` needs more than seven bits.
+    pub const fn client(sap: u8) -> Result<Self> {
+        if sap > 0x7F {
+            return Err(Error::new(ErrorKind::InvalidValue, 0));
+        }
+        Ok(Self::Single(sap))
     }
 
     /// A server address with a logical and a physical device.
     ///
     /// The four-byte form is chosen when either half needs more than seven bits, which
     /// is what a physical address like 0x3FFF ("any") requires.
-    #[must_use]
-    pub const fn server(logical: u16, physical: u16) -> Self {
-        if logical <= 0x7F && physical <= 0x7F {
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidValue`] when either half needs more than fourteen bits.
+    pub const fn server(logical: u16, physical: u16) -> Result<Self> {
+        if logical > 0x3FFF || physical > 0x3FFF {
+            return Err(Error::new(ErrorKind::InvalidValue, 0));
+        }
+        Ok(if logical <= 0x7F && physical <= 0x7F {
             Self::Double { upper: logical as u8, lower: physical as u8 }
         } else {
             Self::Quad { upper: logical, lower: physical }
+        })
+    }
+
+    /// True when every part fits the bits its form gives it.
+    const fn is_valid(self) -> bool {
+        match self {
+            Self::Single(v) => v <= 0x7F,
+            Self::Double { upper, lower } => upper <= 0x7F && lower <= 0x7F,
+            Self::Quad { upper, lower } => upper <= 0x3FFF && lower <= 0x3FFF,
         }
     }
 
@@ -101,6 +124,9 @@ impl Address {
     }
 
     fn encode(self, w: &mut dyn Writer) -> Result<()> {
+        if !self.is_valid() {
+            return Err(Error::new(ErrorKind::InvalidValue, 0));
+        }
         match self {
             Self::Single(v) => w.write_u8((v << 1) | 1),
             Self::Double { upper, lower } => w.write_bytes(&[upper << 1, (lower << 1) | 1]),
@@ -219,12 +245,6 @@ impl Control {
             },
         }
     }
-
-    /// True when this frame carries no information field.
-    #[must_use]
-    pub const fn is_supervisory(self) -> bool {
-        matches!(self, Self::Rr { .. } | Self::Rnr { .. })
-    }
 }
 
 /// A decoded HDLC frame, borrowing its information field.
@@ -294,16 +314,6 @@ impl Encode for Frame<'_> {
         w.write_bytes(&(!fcs).to_le_bytes())?;
         w.write_u8(FLAG)
     }
-}
-
-fn crc_update(mut fcs: u16, data: &[u8]) -> u16 {
-    for b in data {
-        fcs ^= u16::from(*b);
-        for _ in 0..8 {
-            fcs = if fcs & 1 != 0 { (fcs >> 1) ^ 0x8408 } else { fcs >> 1 };
-        }
-    }
-    fcs
 }
 
 /// The shortest HDLC frame that can exist: the two format bytes, a one-byte destination,
@@ -382,6 +392,41 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(Frame<'_>, usize)> {
     Ok((Frame { segmented, destination, source, control, information }, total))
 }
 
+/// What the first bytes of a frame that is not all there yet say about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Header {
+    /// Not enough of it has arrived, or it has no check sequence of its own.
+    Unknown,
+    /// The header check sequence matches, so the length can be trusted. Holds the whole
+    /// frame's size, both flags included.
+    Good(usize),
+    /// The header is not one.
+    Bad,
+}
+
+/// Check a frame's header alone. `bytes` starts at the opening flag.
+fn check_header(bytes: &[u8]) -> Header {
+    let mut r = Reader::new(bytes);
+    let mut header = || {
+        r.skip(1)?;
+        let format = r.u16()?;
+        Address::decode(&mut r)?;
+        Address::decode(&mut r)?;
+        r.skip(1)?;
+        let end = r.offset();
+        Ok::<_, Error>((usize::from(format & 0x07FF), end, r.u16()?.swap_bytes()))
+    };
+    match header() {
+        // Without room for a check sequence and a byte behind it there is no information
+        // field, and these two bytes are the frame check sequence.
+        Ok((len, end, _)) if len < end + 4 => Header::Unknown,
+        Ok((len, end, hcs)) if bytes.get(1..end).is_some_and(|h| fcs16(h) == hcs) => Header::Good(len + 2),
+        Ok(_) => Header::Bad,
+        Err(e) if e.is_truncated() => Header::Unknown,
+        Err(_) => Header::Bad,
+    }
+}
+
 /// What a [`Framer`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found<'a> {
@@ -390,16 +435,14 @@ pub enum Found<'a> {
         /// The frame.
         frame: Frame<'a>,
         /// How many bytes of the input it used, including anything discarded before it.
+        ///
+        /// The closing flag is not counted: it may be the opening flag of the next frame.
         consumed: usize,
     },
     /// No complete frame yet.
     Incomplete {
-        /// How many leading bytes are certainly not part of any frame and may be
-        /// dropped.
-        ///
-        /// This is what keeps a receive buffer bounded on a noisy link: without it, a
-        /// caller that keeps everything until a frame arrives grows without limit while
-        /// a broken transmitter chatters.
+        /// How many leading bytes are certainly not part of any frame. Drop them: what
+        /// is left is never more than one frame.
         discard: usize,
     },
 }
@@ -407,15 +450,11 @@ pub enum Found<'a> {
 /// A resynchronising frame finder over a byte stream.
 ///
 /// Feed it whatever arrives. It returns complete, checksum-valid frames and discards
-/// everything else — line noise, the echo of the frame just sent on a half-duplex bus,
-/// a partial frame from before the link came up.
+/// line noise, damaged frames and half frames.
 ///
-/// The scan does not stop at the first flag that *might* begin a frame. A noise byte
-/// that happens to look like a length field would otherwise make the finder wait
-/// forever for a frame that was never sent, while the real frame sat in the buffer
-/// behind it. So every flag position is tried, a complete frame wins over an incomplete
-/// candidate, and only when nothing completes does the finder report how much it is
-/// still waiting on.
+/// Every flag may begin a frame, so every one is tried. A header whose own check
+/// sequence matches settles the matter: its length is then trusted, and nothing inside
+/// the frame is taken for a frame of its own.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Framer {
     discarded: usize,
@@ -428,152 +467,57 @@ impl Framer {
         Self { discarded: 0 }
     }
 
-    /// How many bytes have been thrown away. A rising count is the symptom of a
-    /// mis-wired or noisy link, and is worth reporting.
+    /// How many bytes that are not flags have been thrown away. A rising count is the
+    /// symptom of a mis-wired or noisy link.
     #[must_use]
     pub const fn discarded(&self) -> usize {
         self.discarded
     }
 
     /// Find the next frame in `buf`.
-    ///
-    /// # Errors
-    /// Never, currently: a malformed candidate is discarded rather than reported, which
-    /// is what a link layer facing noise has to do. The signature keeps the `Result` so
-    /// a future policy — refusing after too many discards, say — does not break callers.
-    pub fn next_frame<'b>(&mut self, buf: &'b [u8]) -> Result<Found<'b>> {
+    pub fn next_frame<'b>(&mut self, buf: &'b [u8]) -> Found<'b> {
         let mut first_incomplete: Option<usize> = None;
         let mut start = 0usize;
 
-        while start < buf.len() {
-            let Some(rel) = buf[start..].iter().position(|b| *b == FLAG) else {
+        while let Some(rest) = buf.get(start..) {
+            let Some(rel) = rest.iter().position(|b| *b == FLAG) else {
                 break;
             };
             let from = start + rel;
-            match decode_frame(&buf[from..]) {
+            let candidate = buf.get(from..).unwrap_or(&[]);
+            start = from + 1;
+            match decode_frame(candidate) {
                 Ok((frame, used)) => {
-                    self.discarded += from;
-                    return Ok(Found::Frame { frame, consumed: from + used });
+                    self.count(buf, from);
+                    return Found::Frame { frame, consumed: from + used - 1 };
                 }
-                Err(e) => {
-                    if e.is_truncated() && first_incomplete.is_none() {
-                        first_incomplete = Some(from);
+                Err(e) if e.is_truncated() => match check_header(candidate) {
+                    Header::Good(_) => {
+                        first_incomplete = first_incomplete.or(Some(from));
+                        break;
                     }
-                    // This flag did not begin a frame. It may have been the *closing*
-                    // flag of one, so the search resumes after it.
-                    start = from + 1;
+                    Header::Unknown => first_incomplete = first_incomplete.or(Some(from)),
+                    Header::Bad => {}
+                },
+                // A damaged frame whose length is good ends at its closing flag, which
+                // may open the next one.
+                Err(e) if e.kind == ErrorKind::BadChecksum => {
+                    if let Header::Good(total) = check_header(candidate) {
+                        start = from + total - 1;
+                    }
                 }
+                Err(_) => {}
             }
         }
 
-        // Everything before the earliest candidate that might still complete is noise.
         let discard = first_incomplete.unwrap_or(buf.len());
-        self.discarded += discard;
-        Ok(Found::Incomplete { discard })
-    }
-}
-
-/// Splits one LLC service data unit across as many information frames as it takes.
-///
-/// The information field is 128 bytes until SNRM negotiates otherwise, so an APDU of any
-/// substance needs several frames: every one but the last sets the segmentation bit, and
-/// the receiver concatenates the information fields.
-///
-/// Not the same mechanism as application-layer block transfer, and they compose. Block
-/// transfer cuts a **value** into APDUs the PDU size can hold; this cuts each **APDU**
-/// into frames the information field can hold. A meter with a 1024-byte PDU size on a
-/// 128-byte link uses both at once.
-///
-/// The unit split is the whole LSDU — LLC header and APDU — because that is what the
-/// link layer carries, so the header rides in the first segment only.
-///
-/// ```
-/// use dlms_cosem_kit::transport::hdlc::{Address, Segmenter, LLC_REQUEST};
-///
-/// let apdu = [0xC0u8; 300];
-/// let mut lsdu = [0u8; 3 + 300];
-/// lsdu[..3].copy_from_slice(&LLC_REQUEST);
-/// lsdu[3..].copy_from_slice(&apdu);
-///
-/// let mut segmenter = Segmenter::new(&lsdu, 128)?;
-/// let mut frame = [0u8; 256];
-/// let mut frames = 0;
-/// while let Some(n) = segmenter.next_frame(
-///     Address::server(1, 17), Address::client(0x10), 0, 0, &mut frame)?
-/// {
-///     assert!(n <= 128 + 16, "each frame fits the link");
-///     frames += 1;
-/// }
-/// assert_eq!(frames, 3, "303 bytes at 128 per frame");
-/// # Ok::<(), dlms_cosem_kit::Error>(())
-/// ```
-#[derive(Debug, Clone, Copy)]
-pub struct Segmenter<'a> {
-    lsdu: &'a [u8],
-    sent: usize,
-    max_info: usize,
-}
-
-impl<'a> Segmenter<'a> {
-    /// Split `lsdu` into information fields of at most `max_info` bytes.
-    ///
-    /// # Errors
-    /// [`ErrorKind::InvalidLength`] when `max_info` is zero, which would never finish.
-    pub fn new(lsdu: &'a [u8], max_info: u16) -> Result<Self> {
-        if max_info == 0 {
-            return Err(Error::new(ErrorKind::InvalidLength, 0));
-        }
-        Ok(Self { lsdu, sent: 0, max_info: usize::from(max_info) })
+        self.count(buf, discard);
+        Found::Incomplete { discard }
     }
 
-    /// True when every segment has been produced.
-    #[must_use]
-    pub const fn is_done(&self) -> bool {
-        self.sent >= self.lsdu.len()
-    }
-
-    /// How many bytes are still to go out.
-    #[must_use]
-    pub const fn remaining(&self) -> usize {
-        self.lsdu.len().saturating_sub(self.sent)
-    }
-
-    /// Encode the next frame into `out`, or `None` when there are none left.
-    ///
-    /// `ns` and `nr` are the link's sequence numbers; the caller owns flow control and
-    /// advances them, because a station that is also acknowledging the peer's frames
-    /// knows things this type does not.
-    ///
-    /// # Errors
-    /// When `out` is too small for the frame.
-    pub fn next_frame(
-        &mut self,
-        destination: Address,
-        source: Address,
-        ns: u8,
-        nr: u8,
-        out: &mut [u8],
-    ) -> Result<Option<usize>> {
-        if self.is_done() {
-            return Ok(None);
-        }
-        let end = self.sent.saturating_add(self.max_info).min(self.lsdu.len());
-        let information = self.lsdu.get(self.sent..end).ok_or(Error::new(ErrorKind::InvalidLength, 0))?;
-        let segmented = end < self.lsdu.len();
-        let frame = Frame {
-            segmented,
-            destination,
-            source,
-            // The poll/final bit closes the transmission, so it belongs on the last
-            // segment: a station that sets it on every one invites the peer to answer
-            // in the middle of an APDU.
-            control: Control::I { ns, nr, pf: !segmented },
-            information,
-        };
-        let mut w = crate::codec::SliceWriter::new(out);
-        frame.encode(&mut w)?;
-        self.sent = end;
-        Ok(Some(w.written()))
+    fn count(&mut self, buf: &[u8], discard: usize) {
+        let noise = buf.iter().take(discard).filter(|b| **b != FLAG).count();
+        self.discarded = self.discarded.saturating_add(noise);
     }
 }
 
@@ -605,6 +549,14 @@ pub struct ReassemblyState {
     len: usize,
     expect_ns: Option<u8>,
     complete: bool,
+}
+
+impl ReassemblyState {
+    /// True when part of a unit has been gathered and the rest is still to come.
+    #[must_use]
+    pub const fn is_partial(&self) -> bool {
+        self.len > 0 && !self.complete
+    }
 }
 
 impl<'a> Reassembler<'a> {
@@ -692,15 +644,11 @@ impl<'a> Reassembler<'a> {
 }
 
 /// Which end of the link a [`Connection`] is.
-///
-/// HDLC as DLMS uses it is not symmetric: the client is the *primary* station and the
-/// only one that may open the link or poll, and the server answers. A connection that did
-/// not know which it was would let a meter send an SNRM, which no meter does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// The primary station: opens the link, polls, and sets the poll bit.
+    /// The primary station: opens the link and polls.
     Client,
-    /// The secondary station: answers, and sets the final bit.
+    /// The secondary station: answers when polled.
     Server,
 }
 
@@ -718,9 +666,6 @@ pub enum LinkState {
 }
 
 /// What a received frame means for the caller.
-///
-/// Every variant is something to *do*, which is the point: a caller loops on frames and
-/// branches on this, and there is nothing else it has to know about HDLC's rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// Nothing to do; keep reading.
@@ -731,53 +676,75 @@ pub enum Event {
     Disconnected,
     /// A complete service data unit is in the reassembler.
     Lsdu,
-    /// Answer with what [`Connection::acknowledge`] builds — a UA confirming the peer's
-    /// SNRM or DISC.
+    /// Answer with what [`Connection::acknowledge`] builds.
     AcknowledgeRequired,
-    /// The peer has stopped short of a complete unit and is waiting to be asked for the
-    /// rest: send what [`Connection::poll`] builds.
+    /// The peer acknowledged part of the message going out, or lost some of it: call
+    /// [`Connection::next_frame`] until it returns `None`.
+    SendRequired,
+    /// Hand the line to the peer with what [`Connection::poll`] builds: it has more to
+    /// send, or it needs to send something again.
     PollRequired,
+    /// The peer has everything and has no answer yet, or asked for a pause. A client
+    /// waits a moment and then sends what [`Connection::poll`] builds.
+    Waiting,
 }
 
-/// One HDLC link, with its sequence numbers.
+/// How many polls and repeats in a row a client sends without the link moving on.
+pub const MAX_IDLE_ROUNDS: u8 = 32;
+
+/// The message a [`Connection`] is sending, as positions in the caller's buffer.
+#[derive(Debug, Clone, Copy, Default)]
+struct Outgoing {
+    len: usize,
+    acked: usize,
+    sent: usize,
+}
+
+/// One HDLC link: handshake, sequence numbers, window and recovery.
 ///
-/// [`Framer`], [`Segmenter`] and [`Reassembler`] are the pieces; this is the machine that
-/// drives them, and it exists because the pieces alone leave the caller holding the two
-/// things that are easy to get wrong: **the SNRM/UA handshake**, whose answer carries the
-/// parameters every later frame is sized by, and **the send and receive sequence
-/// numbers**, which are modulo eight, advance on different events for each role, and
-/// produce a link that half works when they drift.
+/// One message goes out at a time. [`send`](Self::send) starts it, and
+/// [`next_frame`](Self::next_frame) builds the frames the window allows, with the poll
+/// bit on the last one. The connection keeps positions, not bytes, so the caller holds the
+/// message until [`is_settled`](Self::is_settled) and passes it to each call.
 ///
-/// What it deliberately does **not** do is recover from loss. Retransmission needs a
-/// timer, and there is no clock in this crate ([`crate::transport`]); a frame out of
-/// sequence is reported by name so the caller can reset the link, rather than being
-/// silently accepted into the wrong place in a service data unit. Naming that limit is
-/// worth more than a retry loop that cannot time out.
+/// A frame that arrives out of sequence is dropped and asked for again; a frame the peer
+/// did not acknowledge is sent again. What needs a clock is the caller's part: when the
+/// peer stays silent, send what [`poll`](Self::poll) builds.
 ///
 /// ```
-/// use dlms_cosem_kit::transport::hdlc::{Address, Connection, Event, Parameters, Role};
+/// use dlms_cosem_kit::transport::hdlc::{
+///     Address, Connection, Event, LLC_REQUEST, Parameters, Reassembler, Role, decode_frame,
+/// };
 ///
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let client_addr = Address::client(0x10);
-/// let server_addr = Address::server(1, 17);
-/// let mut client = Connection::new(Role::Client, client_addr, server_addr, Parameters::default());
-/// let mut server = Connection::new(Role::Server, server_addr, client_addr, Parameters::default());
+/// let (here, there) = (Address::client(0x10)?, Address::server(1, 17)?);
+/// let mut client = Connection::new(Role::Client, here, there, Parameters::DEFAULT);
+/// let mut meter = Connection::new(Role::Server, there, here, Parameters::DEFAULT);
+/// let (mut wire, mut a, mut b) = ([0u8; 160], [0u8; 512], [0u8; 512]);
+/// let (mut deliver_to_client, mut to_meter) = (Reassembler::new(&mut a), Reassembler::new(&mut b));
 ///
-/// let mut buf = [0u8; 128];
-/// let mut storage = [0u8; 512];
-/// let mut into = dlms_cosem_kit::transport::hdlc::Reassembler::new(&mut storage);
+/// let n = client.connect(&mut wire)?;
+/// assert_eq!(meter.handle(&decode_frame(&wire[..n])?.0, &mut to_meter)?, Event::AcknowledgeRequired);
+/// let n = meter.acknowledge(&mut wire)?;
+/// assert_eq!(client.handle(&decode_frame(&wire[..n])?.0, &mut deliver_to_client)?, Event::Connected);
 ///
-/// // The client opens the link and the server confirms it.
-/// let n = client.connect(&mut buf)?;
-/// let (frame, _) = dlms_cosem_kit::transport::hdlc::decode_frame(&buf[..n])?;
-/// assert_eq!(server.handle(&frame, &mut into)?, Event::AcknowledgeRequired);
-///
-/// let mut reply = [0u8; 128];
-/// let n = server.acknowledge(&mut reply)?;
-/// let (frame, _) = dlms_cosem_kit::transport::hdlc::decode_frame(&reply[..n])?;
-/// assert_eq!(client.handle(&frame, &mut into)?, Event::Connected);
-/// # Ok(())
-/// # }
+/// // 303 bytes at 128 a frame and a window of one: the meter confirms each frame.
+/// let mut message = LLC_REQUEST.to_vec();
+/// message.extend([0xC0; 300]);
+/// client.send(&message)?;
+/// loop {
+///     let mut event = Event::Idle;
+///     while let Some(n) = client.next_frame(&message, &mut wire)? {
+///         event = meter.handle(&decode_frame(&wire[..n])?.0, &mut to_meter)?;
+///     }
+///     if event == Event::Lsdu {
+///         break;
+///     }
+///     assert_eq!(event, Event::PollRequired);
+///     let n = meter.poll(&mut wire)?;
+///     assert_eq!(client.handle(&decode_frame(&wire[..n])?.0, &mut deliver_to_client)?, Event::SendRequired);
+/// }
+/// assert_eq!(meter.apdu(to_meter.lsdu())?, &[0xC0; 300]);
+/// # Ok::<(), dlms_cosem_kit::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct Connection {
@@ -785,10 +752,16 @@ pub struct Connection {
     local: Address,
     peer: Address,
     state: LinkState,
-    /// The sequence number the next information frame this station sends will carry.
-    ns: u8,
-    /// The sequence number this station next expects from the peer.
-    nr: u8,
+    /// The number the next information frame carries.
+    send_seq: u8,
+    /// The oldest number the peer has not acknowledged.
+    acked: u8,
+    /// The number the next information frame from the peer must carry.
+    recv_seq: u8,
+    outgoing: Outgoing,
+    peer_busy: bool,
+    our_turn: bool,
+    idle_rounds: u8,
     proposed: Parameters,
     negotiated: Parameters,
     /// What the pending [`Connection::acknowledge`] is answering.
@@ -798,10 +771,7 @@ pub struct Connection {
 impl Connection {
     /// A link between `local` and `peer`, proposing `proposed` when it opens.
     ///
-    /// Until SNRM and UA have been exchanged the link runs on
-    /// [`Parameters::default`] — 128-byte information fields and a window of one — which
-    /// is what the standard says a station must assume, and what an optical probe often
-    /// stays on.
+    /// Until SNRM and UA have been exchanged the link runs on [`Parameters::DEFAULT`].
     #[must_use]
     pub const fn new(role: Role, local: Address, peer: Address, proposed: Parameters) -> Self {
         Self {
@@ -809,12 +779,23 @@ impl Connection {
             local,
             peer,
             state: LinkState::Disconnected,
-            ns: 0,
-            nr: 0,
+            send_seq: 0,
+            acked: 0,
+            recv_seq: 0,
+            outgoing: Outgoing { len: 0, acked: 0, sent: 0 },
+            peer_busy: false,
+            our_turn: matches!(role, Role::Client),
+            idle_rounds: 0,
             proposed,
             negotiated: Parameters::DEFAULT,
             acknowledging: None,
         }
+    }
+
+    /// The same link, not open, proposing `parameters` when it opens.
+    #[must_use]
+    pub const fn proposing(self, parameters: Parameters) -> Self {
+        Self::new(self.role, self.local, self.peer, parameters)
     }
 
     /// Where the link is.
@@ -835,7 +816,31 @@ impl Connection {
         matches!(self.state, LinkState::Connected)
     }
 
-    /// Build the SNRM that opens the link.
+    /// True when every frame of the message has gone out at least once.
+    #[must_use]
+    pub const fn is_sent(&self) -> bool {
+        self.outgoing.sent == self.outgoing.len
+    }
+
+    /// True when the peer has acknowledged the whole message, so another can start.
+    #[must_use]
+    pub const fn is_settled(&self) -> bool {
+        self.outgoing.acked == self.outgoing.len
+    }
+
+    /// True when the peer has handed over the line. It sends nothing more until polled.
+    #[must_use]
+    pub const fn is_our_turn(&self) -> bool {
+        self.our_turn
+    }
+
+    /// How many polls and repeats have gone out since the link last moved on.
+    #[must_use]
+    pub const fn idle_rounds(&self) -> u8 {
+        self.idle_rounds
+    }
+
+    /// Build the SNRM that opens the link. Call it again to repeat an unanswered one.
     ///
     /// # Errors
     /// [`ErrorKind::UnexpectedMessage`] on a server, which never opens a link, or when
@@ -844,21 +849,9 @@ impl Connection {
         if self.role != Role::Client || self.state == LinkState::Connected {
             return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
         }
-        let mut info = [0u8; 32];
-        let mut iw = crate::codec::SliceWriter::new(&mut info);
-        self.proposed.encode(&mut iw)?;
-        let n = iw.written();
-        let frame = Frame {
-            segmented: false,
-            destination: self.peer,
-            source: self.local,
-            control: Control::Snrm,
-            information: info.get(..n).unwrap_or(&[]),
-        };
-        let mut w = crate::codec::SliceWriter::new(out);
-        frame.encode(&mut w)?;
+        let n = self.unnumbered(Control::Snrm, Some(self.proposed), out)?;
         self.state = LinkState::Connecting;
-        Ok(w.written())
+        Ok(n)
     }
 
     /// Build the DISC that closes the link.
@@ -866,34 +859,35 @@ impl Connection {
     /// # Errors
     /// When `out` is too small.
     pub fn disconnect(&mut self, out: &mut [u8]) -> Result<usize> {
-        let frame = Frame::control_only(self.peer, self.local, Control::Disc);
-        let mut w = crate::codec::SliceWriter::new(out);
-        frame.encode(&mut w)?;
+        let n = self.unnumbered(Control::Disc, None, out)?;
         self.state = LinkState::Disconnecting;
-        Ok(w.written())
+        Ok(n)
     }
 
     /// Build the UA that [`Event::AcknowledgeRequired`] asked for.
     ///
-    /// Answering an SNRM it carries the negotiated parameters, which is how the peer
-    /// learns what it may actually send; answering a DISC it carries nothing.
+    /// Answering an SNRM it carries the negotiated parameters; answering a DISC it
+    /// carries nothing.
     ///
     /// # Errors
     /// [`ErrorKind::UnexpectedMessage`] when nothing is waiting to be acknowledged.
     pub fn acknowledge(&mut self, out: &mut [u8]) -> Result<usize> {
         let pending = self.acknowledging.take().ok_or(Error::new(ErrorKind::UnexpectedMessage, 0))?;
+        self.unnumbered(Control::Ua, (pending == Control::Snrm).then_some(self.negotiated), out)
+    }
+
+    fn unnumbered(&self, control: Control, parameters: Option<Parameters>, out: &mut [u8]) -> Result<usize> {
         let mut info = [0u8; 32];
-        let mut n = 0;
-        if pending == Control::Snrm {
-            let mut iw = crate::codec::SliceWriter::new(&mut info);
-            self.negotiated.encode(&mut iw)?;
-            n = iw.written();
+        let mut iw = crate::codec::SliceWriter::new(&mut info);
+        if let Some(p) = parameters {
+            p.encode(&mut iw)?;
         }
+        let n = iw.written();
         let frame = Frame {
             segmented: false,
             destination: self.peer,
             source: self.local,
-            control: Control::Ua,
+            control,
             information: info.get(..n).unwrap_or(&[]),
         };
         let mut w = crate::codec::SliceWriter::new(out);
@@ -901,152 +895,244 @@ impl Connection {
         Ok(w.written())
     }
 
-    /// Build the receive-ready frame that [`Event::PollRequired`] asked for.
+    /// Build a receive-ready frame: it names the frame expected next and hands the line
+    /// to the peer.
     ///
-    /// It carries this station's receive sequence number, which is what tells the peer
-    /// where to continue, and the poll bit, which is what gives it permission to.
+    /// Send it when [`Event::PollRequired`] or [`Event::Waiting`] asks for it, and when
+    /// the peer has been silent for too long.
     ///
     /// # Errors
-    /// When `out` is too small.
+    /// [`ErrorKind::UnexpectedMessage`] when the link is not open;
+    /// [`ErrorKind::WorkExceeded`] on a client after [`MAX_IDLE_ROUNDS`] of them moved
+    /// nothing.
     pub fn poll(&mut self, out: &mut [u8]) -> Result<usize> {
-        let frame = Frame::control_only(self.peer, self.local, Control::Rr { nr: self.nr, pf: true });
+        if self.state != LinkState::Connected {
+            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+        }
+        self.check_rounds()?;
+        self.idle_rounds = self.idle_rounds.saturating_add(1);
+        let frame = Frame::control_only(self.peer, self.local, Control::Rr { nr: self.recv_seq, pf: true });
         let mut w = crate::codec::SliceWriter::new(out);
         frame.encode(&mut w)?;
+        self.our_turn = false;
         Ok(w.written())
     }
 
-    /// Split a service data unit — the LLC header and the APDU behind it — into frames
-    /// this link can carry.
-    ///
-    /// # Errors
-    /// [`ErrorKind::UnexpectedMessage`] when the link is not open.
-    pub fn segmenter<'d>(&self, lsdu: &'d [u8]) -> Result<Segmenter<'d>> {
-        if self.state != LinkState::Connected {
-            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+    /// A client gives up on a peer that answers without moving on. A server never does:
+    /// it only answers.
+    fn check_rounds(&self) -> Result<()> {
+        if self.role == Role::Client && self.idle_rounds >= MAX_IDLE_ROUNDS {
+            return Err(Error::new(ErrorKind::WorkExceeded, 0));
         }
-        Segmenter::new(lsdu, self.negotiated.max_info_tx)
+        Ok(())
     }
 
-    /// Emit the next frame of a unit, advancing the send sequence number.
-    ///
-    /// This is the reason the segmenter is driven through the connection rather than
-    /// used directly: `ns` advances once per information frame, modulo eight, and a
-    /// caller keeping it by hand is a caller whose link works until the ninth frame.
+    /// Start sending `lsdu`: the LLC header and the APDU behind it.
     ///
     /// # Errors
-    /// When the link is not open, or `out` is too small.
-    pub fn next_frame(&mut self, segmenter: &mut Segmenter<'_>, out: &mut [u8]) -> Result<Option<usize>> {
+    /// [`ErrorKind::UnexpectedMessage`] when the link is not open or the message before it
+    /// is not settled; [`ErrorKind::InvalidLength`] when `lsdu` is empty.
+    pub fn send(&mut self, lsdu: &[u8]) -> Result<()> {
+        if self.state != LinkState::Connected || !self.is_settled() {
+            return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
+        }
+        if lsdu.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidLength, 0));
+        }
+        self.outgoing = Outgoing { len: lsdu.len(), acked: 0, sent: 0 };
+        self.idle_rounds = 0;
+        Ok(())
+    }
+
+    /// Build the next frame of the message `lsdu`, or `None` when the window is full, the
+    /// peer asked for a pause, or everything has gone out.
+    ///
+    /// # Errors
+    /// [`ErrorKind::UnexpectedMessage`] when the link is not open;
+    /// [`ErrorKind::InvalidLength`] when `lsdu` is not the message [`Self::send`] started;
+    /// [`ErrorKind::BufferTooSmall`] when `out` is too small;
+    /// [`ErrorKind::WorkExceeded`] as for [`Self::poll`].
+    pub fn next_frame(&mut self, lsdu: &[u8], out: &mut [u8]) -> Result<Option<usize>> {
         if self.state != LinkState::Connected {
             return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
         }
-        let n = segmenter.next_frame(self.peer, self.local, self.ns, self.nr, out)?;
-        if n.is_some() {
-            self.ns = (self.ns + 1) % 8;
+        let outstanding = seq_distance(self.acked, self.send_seq);
+        let window = self.negotiated.window_tx.min(7) as u8;
+        if self.is_sent() || self.peer_busy || outstanding >= window {
+            return Ok(None);
         }
-        Ok(n)
+        if lsdu.len() != self.outgoing.len {
+            return Err(Error::new(ErrorKind::InvalidLength, 0));
+        }
+        self.check_rounds()?;
+        let from = self.outgoing.sent;
+        let end = from.saturating_add(usize::from(self.negotiated.max_info_tx)).min(lsdu.len());
+        let last = end == lsdu.len();
+        let pf = last || outstanding + 1 >= window;
+        let frame = Frame {
+            segmented: !last,
+            destination: self.peer,
+            source: self.local,
+            control: Control::I { ns: self.send_seq, nr: self.recv_seq, pf },
+            information: lsdu.get(from..end).unwrap_or(&[]),
+        };
+        let mut w = crate::codec::SliceWriter::new(out);
+        frame.encode(&mut w)?;
+        self.send_seq = (self.send_seq + 1) & 7;
+        self.outgoing.sent = end;
+        if pf {
+            self.our_turn = false;
+        }
+        Ok(Some(w.written()))
     }
 
     /// Take one received frame and say what it means.
     ///
-    /// Frames carrying information are pushed into `into`; supervisory and unnumbered
-    /// frames are handled here.
+    /// Frames between other stations are ignored: an RS-485 bus carries several meters.
     ///
     /// # Errors
-    /// [`ErrorKind::UnexpectedMessage`] for a frame that is not addressed to this
-    /// station, or whose send sequence number is neither the expected one nor a repeat
-    /// of the last accepted one — recovering from *that* needs a timer this crate does
-    /// not have, so it is named rather than guessed at.
+    /// [`ErrorKind::UnexpectedMessage`] for an information frame while the link is down;
+    /// [`ErrorKind::BufferTooSmall`] when a unit does not fit `into`, which also takes the
+    /// link down, because the rest of it cannot be placed.
     pub fn handle(&mut self, frame: &Frame<'_>, into: &mut Reassembler<'_>) -> Result<Event> {
-        // A frame for somebody else on a shared bus is not this link's business. RS-485
-        // segments carry several meters, and accepting one addressed elsewhere mixes two
-        // conversations into one reassembly buffer.
-        if frame.destination != self.local {
+        if frame.destination != self.local || frame.source != self.peer {
             return Ok(Event::Idle);
         }
         match frame.control {
-            Control::Snrm => {
-                if self.role != Role::Server {
-                    return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-                }
-                let peer = Parameters::decode(frame.information)?;
-                self.negotiated = self.proposed.negotiate(peer);
-                self.reset_sequence();
-                self.state = LinkState::Connected;
+            Control::Snrm if self.role == Role::Server => {
+                self.open(frame, into)?;
                 self.acknowledging = Some(Control::Snrm);
-                into.reset();
                 Ok(Event::AcknowledgeRequired)
             }
-            Control::Ua => {
-                if self.state == LinkState::Connecting {
-                    // The UA carries the parameters the peer actually agreed to, and
-                    // every later frame is sized by them.
-                    let peer = Parameters::decode(frame.information)?;
-                    self.negotiated = self.proposed.negotiate(peer);
-                    self.reset_sequence();
-                    self.state = LinkState::Connected;
-                    into.reset();
-                    return Ok(Event::Connected);
-                }
-                // Otherwise it answers our DISC.
+            Control::Ua if self.state == LinkState::Connecting => {
+                self.open(frame, into)?;
+                Ok(Event::Connected)
+            }
+            Control::Ua if self.state == LinkState::Disconnecting => {
                 self.state = LinkState::Disconnected;
                 Ok(Event::Disconnected)
             }
-            Control::Disc => {
+            Control::Disc if self.role == Role::Server => {
                 self.state = LinkState::Disconnected;
                 self.acknowledging = Some(Control::Disc);
                 Ok(Event::AcknowledgeRequired)
             }
-            // The peer is not connected, or rejected the frame. Either way the link is
-            // not usable and pretending otherwise wastes a round trip per frame.
             Control::Dm | Control::Frmr => {
                 self.state = LinkState::Disconnected;
                 Ok(Event::Disconnected)
             }
-            Control::I { ns, .. } => {
-                if self.state != LinkState::Connected {
-                    return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-                }
-                // A repeat of the frame just accepted is a retransmission of something
-                // already held: ignoring it is right, and concatenating it again is the
-                // bug that produces an APDU with a duplicated middle.
-                if ns == (self.nr + 7) % 8 {
-                    return Ok(Event::Idle);
-                }
-                if ns != self.nr {
-                    return Err(Error::new(ErrorKind::UnexpectedMessage, 0));
-                }
-                self.nr = (self.nr + 1) % 8;
-                if into.push(frame)? {
-                    return Ok(Event::Lsdu);
-                }
-                // The unit is not finished. If the peer has given up the line — the
-                // poll/final bit closes a transmission — it is waiting to be asked for
-                // the rest.
-                let handed_over = match frame.control {
-                    Control::I { pf, .. } => pf,
-                    _ => false,
-                };
-                Ok(if handed_over { Event::PollRequired } else { Event::Idle })
+            Control::I { ns, nr, pf } => match self.state {
+                LinkState::Connected => self.information(frame, ns, nr, pf, into),
+                LinkState::Disconnected => Err(Error::new(ErrorKind::UnexpectedMessage, 0)),
+                LinkState::Connecting | LinkState::Disconnecting => Ok(Event::Idle),
+            },
+            Control::Rr { nr, pf } | Control::Rnr { nr, pf } if self.is_connected() => {
+                self.peer_busy = matches!(frame.control, Control::Rnr { .. });
+                self.acknowledged(nr, pf);
+                Ok(if !pf {
+                    Event::Idle
+                } else if !self.is_sent() && !self.peer_busy {
+                    Event::SendRequired
+                } else if self.role == Role::Client {
+                    Event::Waiting
+                } else {
+                    Event::PollRequired
+                })
             }
-            Control::Rr { .. } | Control::Rnr { .. } | Control::Ui => Ok(Event::Idle),
+            // A repeated UA, a frame for a link that is not up, or an unnumbered push.
+            _ => Ok(Event::Idle),
         }
+    }
+
+    fn information(
+        &mut self,
+        frame: &Frame<'_>,
+        ns: u8,
+        nr: u8,
+        pf: bool,
+        into: &mut Reassembler<'_>,
+    ) -> Result<Event> {
+        self.acknowledged(nr, pf);
+        // Anything but the frame expected next is a repeat, or follows one that was lost.
+        // Dropping it and naming the expected one brings the peer back in step.
+        if ns == self.recv_seq {
+            match into.push(frame) {
+                Ok(complete) => {
+                    self.recv_seq = (self.recv_seq + 1) & 7;
+                    self.idle_rounds = 0;
+                    if complete {
+                        return Ok(Event::Lsdu);
+                    }
+                }
+                Err(e) => {
+                    self.state = LinkState::Disconnected;
+                    into.reset();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(if !pf {
+            Event::Idle
+        } else if !self.is_sent() && !self.peer_busy {
+            Event::SendRequired
+        } else {
+            Event::PollRequired
+        })
+    }
+
+    /// The peer expects frame `nr` next: everything before it has arrived. When it also
+    /// hands over the line, whatever it did not acknowledge was lost and goes out again.
+    fn acknowledged(&mut self, nr: u8, line: bool) {
+        let count = seq_distance(self.acked, nr);
+        // A number that acknowledges frames never sent says nothing.
+        if count > 0 && count <= seq_distance(self.acked, self.send_seq) {
+            let bytes = usize::from(count).saturating_mul(usize::from(self.negotiated.max_info_tx));
+            self.outgoing.acked = self.outgoing.acked.saturating_add(bytes).min(self.outgoing.len);
+            self.acked = nr;
+            self.idle_rounds = 0;
+        }
+        if line {
+            self.our_turn = true;
+            if self.send_seq != self.acked {
+                self.idle_rounds = self.idle_rounds.saturating_add(1);
+            }
+            self.send_seq = self.acked;
+            self.outgoing.sent = self.outgoing.acked;
+        }
+    }
+
+    /// The APDU behind the LLC header of a unit received on this link.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidValue`] when the unit does not begin with the header the peer's
+    /// side sends.
+    pub fn apdu<'u>(&self, lsdu: &'u [u8]) -> Result<&'u [u8]> {
+        let header = match self.role {
+            Role::Client => LLC_RESPONSE,
+            Role::Server => LLC_REQUEST,
+        };
+        lsdu.strip_prefix(&header).ok_or(Error::new(ErrorKind::InvalidValue, 0))
     }
 
     /// Forget the link, ready for a new one on the same wire.
     pub const fn reset(&mut self) {
-        self.state = LinkState::Disconnected;
-        self.negotiated = Parameters::DEFAULT;
-        self.acknowledging = None;
-        self.reset_sequence();
+        *self = Self::new(self.role, self.local, self.peer, self.proposed);
     }
 
-    /// SNRM and UA reset both counters at both ends. A station that carried them over
-    /// answers the first frame of a new link with the sequence number of the last frame
-    /// of the old one.
-    const fn reset_sequence(&mut self) {
-        self.ns = 0;
-        self.nr = 0;
+    /// Take the link up on the parameters in `frame`, with every counter at zero.
+    fn open(&mut self, frame: &Frame<'_>, into: &mut Reassembler<'_>) -> Result<()> {
+        let peer = Parameters::decode(frame.information)?;
+        self.reset();
+        self.negotiated = self.proposed.negotiate(peer);
+        self.state = LinkState::Connected;
+        into.reset();
+        Ok(())
     }
+}
+
+/// How far `to` is ahead of `from`, modulo eight.
+const fn seq_distance(from: u8, to: u8) -> u8 {
+    to.wrapping_sub(from) & 7
 }
 
 /// The link parameters SNRM proposes and UA confirms.
@@ -1077,7 +1163,13 @@ impl Parameters {
     pub const DEFAULT: Self = Self { max_info_tx: 128, max_info_rx: 128, window_tx: 1, window_rx: 1 };
 
     /// Encode as the SNRM/UA information field.
+    ///
+    /// # Errors
+    /// When `w` is full, or a size or a window is zero.
     pub fn encode(&self, w: &mut dyn Writer) -> Result<()> {
+        if self.max_info_tx == 0 || self.max_info_rx == 0 || self.window_tx == 0 || self.window_rx == 0 {
+            return Err(Error::new(ErrorKind::InvalidValue, 0));
+        }
         let mut body = [0u8; 32];
         let mut bw = crate::codec::SliceWriter::new(&mut body);
         write_param(&mut bw, 5, u32::from(self.max_info_tx))?;
@@ -1089,7 +1181,14 @@ impl Parameters {
         w.write_bytes(&body[..n])
     }
 
+    /// The largest information field a frame can carry: its length field has eleven bits,
+    /// and up to fifteen bytes of that are header and check sequences.
+    pub const MAX_INFO: u16 = 0x7FF - 15;
+
     /// Decode an SNRM/UA information field, keeping the default for anything absent.
+    ///
+    /// # Errors
+    /// When the field is malformed, or a size or a window in it is zero.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut out = Self::default();
         if bytes.is_empty() {
@@ -1109,6 +1208,9 @@ impl Parameters {
             for b in raw {
                 v = (v << 8) | u32::from(*b);
             }
+            if v == 0 && (5..=8).contains(&id) {
+                return Err(inner.err(ErrorKind::InvalidValue));
+            }
             match id {
                 5 => out.max_info_tx = u16::try_from(v).unwrap_or(u16::MAX),
                 6 => out.max_info_rx = u16::try_from(v).unwrap_or(u16::MAX),
@@ -1121,22 +1223,18 @@ impl Parameters {
     }
 
     /// What both sides can do: each side's send limit capped by the other's receive
-    /// limit.
+    /// limit, and both by what a frame and a sequence number can hold.
     #[must_use]
     pub const fn negotiate(self, peer: Self) -> Self {
+        const fn min(a: u32, b: u32) -> u32 {
+            if a < b { a } else { b }
+        }
+        const MAX_INFO: u32 = Parameters::MAX_INFO as u32;
         Self {
-            max_info_tx: if self.max_info_tx < peer.max_info_rx {
-                self.max_info_tx
-            } else {
-                peer.max_info_rx
-            },
-            max_info_rx: if self.max_info_rx < peer.max_info_tx {
-                self.max_info_rx
-            } else {
-                peer.max_info_tx
-            },
-            window_tx: if self.window_tx < peer.window_rx { self.window_tx } else { peer.window_rx },
-            window_rx: if self.window_rx < peer.window_tx { self.window_rx } else { peer.window_tx },
+            max_info_tx: min(min(self.max_info_tx as u32, peer.max_info_rx as u32), MAX_INFO) as u16,
+            max_info_rx: min(min(self.max_info_rx as u32, peer.max_info_tx as u32), MAX_INFO) as u16,
+            window_tx: min(min(self.window_tx, peer.window_rx), 7),
+            window_rx: min(min(self.window_rx, peer.window_tx), 7),
         }
     }
 }
@@ -1151,6 +1249,8 @@ fn write_param(w: &mut dyn Writer, id: u8, value: u32) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use hex_literal::hex;
+
     use super::*;
     use crate::codec::SliceWriter;
 
@@ -1182,14 +1282,14 @@ mod tests {
     fn a_client_address_is_the_sap_shifted_and_marked() {
         let mut buf = [0u8; 4];
         let mut w = SliceWriter::new(&mut buf);
-        Address::client(0x10).encode(&mut w).unwrap();
+        Address::client(0x10).unwrap().encode(&mut w).unwrap();
         assert_eq!(w.as_slice(), [0x21]);
     }
 
     #[test]
     fn a_wide_physical_address_forces_the_four_byte_form() {
-        assert_eq!(Address::server(1, 0x3FFF).len(), 4);
-        assert_eq!(Address::server(1, 17).len(), 2);
+        assert_eq!(Address::server(1, 0x3FFF).unwrap().len(), 4);
+        assert_eq!(Address::server(1, 17).unwrap().len(), 2);
     }
 
     #[test]
@@ -1215,8 +1315,8 @@ mod tests {
     fn a_frame_with_information_carries_both_check_sequences() {
         let frame = Frame {
             segmented: false,
-            destination: Address::server(1, 17),
-            source: Address::client(0x10),
+            destination: Address::server(1, 17).unwrap(),
+            source: Address::client(0x10).unwrap(),
             control: Control::I { ns: 0, nr: 0, pf: true },
             information: &[0xE6, 0xE6, 0x00, 0xC0, 0x01, 0x81],
         };
@@ -1235,8 +1335,8 @@ mod tests {
     #[test]
     fn a_supervisory_frame_has_no_header_check_sequence() {
         let frame = Frame::control_only(
-            Address::server(1, 17),
-            Address::client(0x10),
+            Address::server(1, 17).unwrap(),
+            Address::client(0x10).unwrap(),
             Control::Rr { nr: 1, pf: true },
         );
         let mut buf = [0u8; 32];
@@ -1251,8 +1351,8 @@ mod tests {
     fn a_flipped_bit_is_caught_by_the_frame_check_sequence() {
         let frame = Frame {
             segmented: false,
-            destination: Address::client(0x10),
-            source: Address::server(1, 17),
+            destination: Address::client(0x10).unwrap(),
+            source: Address::server(1, 17).unwrap(),
             control: Control::I { ns: 0, nr: 1, pf: true },
             information: &[1, 2, 3, 4],
         };
@@ -1274,8 +1374,8 @@ mod tests {
     fn the_framer_resynchronises_past_noise() {
         let frame = Frame {
             segmented: false,
-            destination: Address::client(0x10),
-            source: Address::server(1, 17),
+            destination: Address::client(0x10).unwrap(),
+            source: Address::server(1, 17).unwrap(),
             control: Control::Ua,
             information: &[0x81, 0x80, 0x06, 0x05, 0x01, 0x80, 0x06, 0x01, 0x80],
         };
@@ -1289,17 +1389,18 @@ mod tests {
         stream.extend_from_slice(&good);
 
         let mut framer = Framer::new();
-        let Found::Frame { frame: back, consumed } = framer.next_frame(&stream).unwrap() else {
+        let Found::Frame { frame: back, consumed } = framer.next_frame(&stream) else {
             panic!("the frame behind the noise was not found");
         };
         assert_eq!(back, frame);
-        assert_eq!(consumed, stream.len());
-        assert!(framer.discarded() >= 4, "the noise was counted");
+        assert_eq!(consumed, stream.len() - 1, "the closing flag may open the next frame");
+        assert_eq!(framer.discarded(), 3, "the noise was counted, the flag was not");
     }
 
     #[test]
     fn the_framer_waits_rather_than_failing_on_a_partial_frame() {
-        let frame = Frame::control_only(Address::client(0x10), Address::server(1, 17), Control::Ua);
+        let frame =
+            Frame::control_only(Address::client(0x10).unwrap(), Address::server(1, 17).unwrap(), Control::Ua);
         let mut buf = [0u8; 32];
         let mut w = SliceWriter::new(&mut buf);
         frame.encode(&mut w).unwrap();
@@ -1307,70 +1408,11 @@ mod tests {
         let mut framer = Framer::new();
         for split in 1..n {
             assert!(
-                matches!(framer.next_frame(&buf[..split]).unwrap(), Found::Incomplete { discard: 0 }),
+                matches!(framer.next_frame(&buf[..split]), Found::Incomplete { discard: 0 }),
                 "a frame cut at {split} must be waited for, not rejected or discarded"
             );
         }
-        assert!(matches!(framer.next_frame(&buf[..n]).unwrap(), Found::Frame { .. }));
-    }
-
-    /// Split, frame, find, reassemble — and get the same bytes back.
-    #[test]
-    fn a_long_apdu_survives_segmentation_and_reassembly() {
-        let lsdu: alloc::vec::Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
-        for max_info in [1u16, 2, 31, 32, 33, 128, 999, 1000, 1001] {
-            let mut stream = alloc::vec::Vec::new();
-            let mut segmenter = Segmenter::new(&lsdu, max_info).unwrap();
-            let mut ns = 0u8;
-            let mut frames = 0;
-            let mut buf = [0u8; 1100];
-            while let Some(n) =
-                segmenter.next_frame(Address::server(1, 17), Address::client(0x10), ns, 0, &mut buf).unwrap()
-            {
-                stream.extend_from_slice(&buf[..n]);
-                ns = (ns + 1) % 8;
-                frames += 1;
-            }
-            let expected_frames = lsdu.len().div_ceil(usize::from(max_info));
-            assert_eq!(frames, expected_frames, "at {max_info} bytes a frame");
-
-            let mut storage = [0u8; 1100];
-            let mut assembled = Reassembler::new(&mut storage);
-            let mut framer = Framer::new();
-            let mut offset = 0;
-            let mut done = false;
-            while let Ok(Found::Frame { frame, consumed }) = framer.next_frame(&stream[offset..]) {
-                assert!(
-                    frame.information.len() <= usize::from(max_info),
-                    "a segment overran the negotiated information field"
-                );
-                done = assembled.push(&frame).unwrap();
-                offset += consumed;
-                if done {
-                    break;
-                }
-            }
-            assert!(done, "the last segment must clear the segmentation bit");
-            assert_eq!(assembled.lsdu(), &lsdu[..], "at {max_info} bytes a frame");
-        }
-    }
-
-    /// The poll/final bit closes a transmission, so it goes on the last segment only.
-    /// Setting it on every one invites the peer to answer in the middle of an APDU.
-    #[test]
-    fn only_the_last_segment_is_final() {
-        let lsdu = [0xAAu8; 300];
-        let mut segmenter = Segmenter::new(&lsdu, 128).unwrap();
-        let mut buf = [0u8; 256];
-        let mut flags = alloc::vec::Vec::new();
-        while let Some(n) =
-            segmenter.next_frame(Address::server(1, 17), Address::client(0x10), 0, 0, &mut buf).unwrap()
-        {
-            let (frame, _) = decode_frame(&buf[..n]).unwrap();
-            let Control::I { pf, .. } = frame.control else { panic!("not an information frame") };
-            flags.push((frame.segmented, pf));
-        }
-        assert_eq!(flags, [(true, false), (true, false), (false, true)]);
+        assert!(matches!(framer.next_frame(&buf[..n]), Found::Frame { .. }));
     }
 
     #[test]
@@ -1379,8 +1421,8 @@ mod tests {
         let mut assembled = Reassembler::new(&mut storage);
         let seg = |ns, segmented, info| Frame {
             segmented,
-            destination: Address::client(0x10),
-            source: Address::server(1, 17),
+            destination: Address::client(0x10).unwrap(),
+            source: Address::server(1, 17).unwrap(),
             control: Control::I { ns, nr: 0, pf: !segmented },
             information: info,
         };
@@ -1400,8 +1442,8 @@ mod tests {
             let last = ns == 7;
             let frame = Frame {
                 segmented: !last,
-                destination: Address::client(0x10),
-                source: Address::server(1, 17),
+                destination: Address::client(0x10).unwrap(),
+                source: Address::server(1, 17).unwrap(),
                 control: Control::I { ns, nr: 0, pf: last },
                 information: &[ns],
             };
@@ -1416,8 +1458,8 @@ mod tests {
         let mut storage = [0u8; 32];
         let mut assembled = Reassembler::new(&mut storage);
         let rr = Frame::control_only(
-            Address::client(0x10),
-            Address::server(1, 17),
+            Address::client(0x10).unwrap(),
+            Address::server(1, 17).unwrap(),
             Control::Rr { nr: 1, pf: true },
         );
         assert!(!assembled.push(&rr).unwrap());
@@ -1430,122 +1472,12 @@ mod tests {
         let mut assembled = Reassembler::new(&mut storage);
         let frame = Frame {
             segmented: true,
-            destination: Address::client(0x10),
-            source: Address::server(1, 17),
+            destination: Address::client(0x10).unwrap(),
+            source: Address::server(1, 17).unwrap(),
             control: Control::I { ns: 0, nr: 0, pf: false },
             information: &[0; 8],
         };
         assert!(matches!(assembled.push(&frame).unwrap_err().kind, ErrorKind::BufferTooSmall { .. }));
-    }
-
-    #[test]
-    fn an_information_field_of_zero_would_never_finish() {
-        assert_eq!(Segmenter::new(&[1, 2, 3], 0).unwrap_err().kind, ErrorKind::InvalidLength);
-    }
-
-    /// A whole link, both ends in one process: open it, carry a unit that needs several
-    /// frames, and close it — with neither side keeping a sequence number by hand.
-    #[test]
-    fn a_link_opens_carries_a_long_unit_and_closes() {
-        let client_addr = Address::client(0x10);
-        let server_addr = Address::server(1, 17);
-        let proposed = Parameters { max_info_tx: 64, max_info_rx: 64, window_tx: 1, window_rx: 1 };
-        let mut client = Connection::new(Role::Client, client_addr, server_addr, proposed);
-        let mut server = Connection::new(Role::Server, server_addr, client_addr, Parameters::default());
-
-        let mut a = [0u8; 256];
-        let mut b = [0u8; 256];
-        let mut client_storage = [0u8; 1024];
-        let mut server_storage = [0u8; 1024];
-        let mut to_server = Reassembler::new(&mut server_storage);
-        let mut to_client = Reassembler::new(&mut client_storage);
-
-        // SNRM / UA.
-        let n = client.connect(&mut a).unwrap();
-        let (f, _) = decode_frame(&a[..n]).unwrap();
-        assert_eq!(server.handle(&f, &mut to_server).unwrap(), Event::AcknowledgeRequired);
-        let m = server.acknowledge(&mut b).unwrap();
-        let (f, _) = decode_frame(&b[..m]).unwrap();
-        assert_eq!(client.handle(&f, &mut to_client).unwrap(), Event::Connected);
-        assert!(client.is_connected() && server.is_connected());
-        // Each side sends at most what the other will receive.
-        assert_eq!(client.parameters().max_info_tx, 64);
-        assert_eq!(server.parameters().max_info_tx, 64, "capped by what the client proposed to receive");
-
-        // A unit several frames long, from client to server.
-        let lsdu: alloc::vec::Vec<u8> = (0..200u32).map(|i| (i % 251) as u8).collect();
-        let mut segmenter = client.segmenter(&lsdu).unwrap();
-        let mut sequence_numbers = alloc::vec::Vec::new();
-        let mut event = Event::Idle;
-        while let Some(n) = client.next_frame(&mut segmenter, &mut a).unwrap() {
-            let (f, _) = decode_frame(&a[..n]).unwrap();
-            let Control::I { ns, .. } = f.control else { panic!("an information frame") };
-            sequence_numbers.push(ns);
-            event = server.handle(&f, &mut to_server).unwrap();
-        }
-        assert_eq!(sequence_numbers, [0, 1, 2, 3], "the connection counted, not the caller");
-        assert_eq!(event, Event::Lsdu);
-        assert_eq!(to_server.lsdu(), &lsdu[..]);
-
-        // And back, with the roles reversed.
-        let reply: alloc::vec::Vec<u8> = (0..150u32).map(|i| (i % 97) as u8).collect();
-        let mut segmenter = server.segmenter(&reply).unwrap();
-        let mut event = Event::Idle;
-        while let Some(m) = server.next_frame(&mut segmenter, &mut b).unwrap() {
-            let (f, _) = decode_frame(&b[..m]).unwrap();
-            event = client.handle(&f, &mut to_client).unwrap();
-        }
-        assert_eq!(event, Event::Lsdu);
-        assert_eq!(to_client.lsdu(), &reply[..]);
-
-        // DISC / UA.
-        let n = client.disconnect(&mut a).unwrap();
-        let (f, _) = decode_frame(&a[..n]).unwrap();
-        assert_eq!(server.handle(&f, &mut to_server).unwrap(), Event::AcknowledgeRequired);
-        let m = server.acknowledge(&mut b).unwrap();
-        let (f, _) = decode_frame(&b[..m]).unwrap();
-        assert_eq!(client.handle(&f, &mut to_client).unwrap(), Event::Disconnected);
-        assert!(!client.is_connected() && !server.is_connected());
-    }
-
-    /// The counters are modulo eight, so a link that carries more than eight frames is
-    /// where a hand-kept sequence number goes wrong — and it goes wrong by *working*
-    /// for the first eight.
-    #[test]
-    fn the_sequence_numbers_wrap_at_eight_and_keep_working() {
-        let client_addr = Address::client(0x10);
-        let server_addr = Address::server(1, 17);
-        let mut client = Connection::new(Role::Client, client_addr, server_addr, Parameters::default());
-        let mut server = Connection::new(Role::Server, server_addr, client_addr, Parameters::default());
-        let mut a = [0u8; 256];
-        let mut b = [0u8; 256];
-        let mut storage = [0u8; 4096];
-        let mut into = Reassembler::new(&mut storage);
-        let mut scratch = [0u8; 64];
-        let mut ignored = Reassembler::new(&mut scratch);
-
-        let n = client.connect(&mut a).unwrap();
-        let (f, _) = decode_frame(&a[..n]).unwrap();
-        server.handle(&f, &mut into).unwrap();
-        let m = server.acknowledge(&mut b).unwrap();
-        let (f, _) = decode_frame(&b[..m]).unwrap();
-        client.handle(&f, &mut ignored).unwrap();
-
-        // Twenty frames' worth: two and a half turns of the modulo-eight counter.
-        let lsdu = [0xABu8; 20 * 128];
-        let mut segmenter = client.segmenter(&lsdu).unwrap();
-        let mut seen = alloc::vec::Vec::new();
-        let mut event = Event::Idle;
-        while let Some(n) = client.next_frame(&mut segmenter, &mut a).unwrap() {
-            let (f, _) = decode_frame(&a[..n]).unwrap();
-            let Control::I { ns, .. } = f.control else { panic!() };
-            seen.push(ns);
-            event = server.handle(&f, &mut into).unwrap();
-        }
-        assert_eq!(seen.len(), 20);
-        assert_eq!(&seen[..10], &[0, 1, 2, 3, 4, 5, 6, 7, 0, 1], "and it wrapped");
-        assert_eq!(event, Event::Lsdu);
-        assert_eq!(into.lsdu().len(), lsdu.len());
     }
 
     /// A frame addressed to another station on the same bus belongs to another
@@ -1554,16 +1486,16 @@ mod tests {
     fn a_frame_for_another_station_is_ignored_rather_than_reassembled() {
         let mut server = Connection::new(
             Role::Server,
-            Address::server(1, 17),
-            Address::client(0x10),
+            Address::server(1, 17).unwrap(),
+            Address::client(0x10).unwrap(),
             Parameters::default(),
         );
         let mut storage = [0u8; 64];
         let mut into = Reassembler::new(&mut storage);
         let elsewhere = Frame {
             segmented: false,
-            destination: Address::server(1, 99),
-            source: Address::client(0x10),
+            destination: Address::server(1, 99).unwrap(),
+            source: Address::client(0x10).unwrap(),
             control: Control::I { ns: 0, nr: 0, pf: true },
             information: &[1, 2, 3],
         };
@@ -1571,62 +1503,18 @@ mod tests {
         assert!(into.is_empty(), "nothing of another station's conversation was kept");
     }
 
-    /// A retransmission of the frame just accepted is ignored; a gap is named. Recovering
-    /// from the gap needs a timer, which is the caller's, so the link says so rather than
-    /// concatenating the fragment into the wrong place.
-    #[test]
-    fn a_repeat_is_ignored_and_a_gap_is_named() {
-        let client_addr = Address::client(0x10);
-        let server_addr = Address::server(1, 17);
-        let mut client = Connection::new(Role::Client, client_addr, server_addr, Parameters::default());
-        let mut server = Connection::new(Role::Server, server_addr, client_addr, Parameters::default());
-        let mut a = [0u8; 256];
-        let mut b = [0u8; 256];
-        let mut storage = [0u8; 256];
-        let mut into = Reassembler::new(&mut storage);
-        let mut scratch = [0u8; 64];
-        let mut ignored = Reassembler::new(&mut scratch);
-
-        let n = client.connect(&mut a).unwrap();
-        let (f, _) = decode_frame(&a[..n]).unwrap();
-        server.handle(&f, &mut into).unwrap();
-        let m = server.acknowledge(&mut b).unwrap();
-        let (f, _) = decode_frame(&b[..m]).unwrap();
-        client.handle(&f, &mut ignored).unwrap();
-
-        let lsdu = [0xAAu8; 200];
-        let mut segmenter = client.segmenter(&lsdu).unwrap();
-        let n = client.next_frame(&mut segmenter, &mut a).unwrap().unwrap();
-        let (first, _) = decode_frame(&a[..n]).unwrap();
-        assert_eq!(server.handle(&first, &mut into).unwrap(), Event::Idle);
-        let held = into.len();
-        // The same frame again.
-        assert_eq!(server.handle(&first, &mut into).unwrap(), Event::Idle);
-        assert_eq!(into.len(), held, "a retransmission must not be concatenated twice");
-
-        // And a frame from two places further on.
-        let jumped = Frame {
-            segmented: true,
-            destination: server_addr,
-            source: client_addr,
-            control: Control::I { ns: 5, nr: 0, pf: false },
-            information: &[9, 9],
-        };
-        assert_eq!(server.handle(&jumped, &mut into).unwrap_err().kind, ErrorKind::UnexpectedMessage);
-    }
-
     /// A server never opens a link, and nothing may flow before one is open.
     #[test]
     fn the_roles_are_not_interchangeable() {
         let mut server = Connection::new(
             Role::Server,
-            Address::server(1, 17),
-            Address::client(0x10),
+            Address::server(1, 17).unwrap(),
+            Address::client(0x10).unwrap(),
             Parameters::default(),
         );
         let mut out = [0u8; 64];
         assert_eq!(server.connect(&mut out).unwrap_err().kind, ErrorKind::UnexpectedMessage);
-        assert_eq!(server.segmenter(&[1, 2, 3]).unwrap_err().kind, ErrorKind::UnexpectedMessage);
+        assert_eq!(server.send(&[1, 2, 3]).unwrap_err().kind, ErrorKind::UnexpectedMessage);
         assert_eq!(server.acknowledge(&mut out).unwrap_err().kind, ErrorKind::UnexpectedMessage);
     }
 
@@ -1655,7 +1543,8 @@ mod tests {
         // A noise byte that looks like the start of a long frame, then a real one. A
         // finder that stopped at the first plausible flag would wait for a frame that
         // was never sent while the real one sat behind it.
-        let frame = Frame::control_only(Address::client(0x10), Address::server(1, 17), Control::Ua);
+        let frame =
+            Frame::control_only(Address::client(0x10).unwrap(), Address::server(1, 17).unwrap(), Control::Ua);
         let mut buf = [0u8; 32];
         let mut w = SliceWriter::new(&mut buf);
         frame.encode(&mut w).unwrap();
@@ -1666,11 +1555,11 @@ mod tests {
         stream.extend_from_slice(good);
 
         let mut framer = Framer::new();
-        let Found::Frame { frame: back, consumed } = framer.next_frame(&stream).unwrap() else {
+        let Found::Frame { frame: back, consumed } = framer.next_frame(&stream) else {
             panic!("the real frame was not found behind a false candidate");
         };
         assert_eq!(back, frame);
-        assert_eq!(consumed, stream.len());
+        assert_eq!(consumed, stream.len() - 1, "the closing flag may open the next frame");
     }
 
     #[test]
@@ -1678,7 +1567,7 @@ mod tests {
         let mut framer = Framer::new();
         let noise = [0xAAu8, 0xBB, 0xCC, 0xDD];
         assert_eq!(
-            framer.next_frame(&noise).unwrap(),
+            framer.next_frame(&noise),
             Found::Incomplete { discard: 4 },
             "with no flag at all, every byte can go"
         );
@@ -1687,7 +1576,8 @@ mod tests {
 
     #[test]
     fn noise_before_a_partial_frame_is_discardable_and_the_partial_is_kept() {
-        let frame = Frame::control_only(Address::client(0x10), Address::server(1, 17), Control::Ua);
+        let frame =
+            Frame::control_only(Address::client(0x10).unwrap(), Address::server(1, 17).unwrap(), Control::Ua);
         let mut buf = [0u8; 32];
         let mut w = SliceWriter::new(&mut buf);
         frame.encode(&mut w).unwrap();
@@ -1699,9 +1589,457 @@ mod tests {
 
         let mut framer = Framer::new();
         assert_eq!(
-            framer.next_frame(&stream).unwrap(),
+            framer.next_frame(&stream),
             Found::Incomplete { discard: 3 },
             "the leading noise goes, the partial frame stays"
         );
+    }
+
+    /// The two ends of one link and the storage each reassembles into.
+    struct Pair {
+        client: Connection,
+        server: Connection,
+        client_storage: [u8; 2048],
+        server_storage: [u8; 2048],
+        client_rx: ReassemblyState,
+        server_rx: ReassemblyState,
+    }
+
+    impl Pair {
+        fn open(proposed: Parameters) -> Self {
+            let (c, s) = (Address::client(0x10).unwrap(), Address::server(1, 17).unwrap());
+            let mut pair = Self {
+                client: Connection::new(Role::Client, c, s, proposed),
+                server: Connection::new(Role::Server, s, c, proposed),
+                client_storage: [0; 2048],
+                server_storage: [0; 2048],
+                client_rx: ReassemblyState::default(),
+                server_rx: ReassemblyState::default(),
+            };
+            let mut buf = [0u8; 64];
+            let n = pair.client.connect(&mut buf).unwrap();
+            assert_eq!(pair.deliver_to_server(&buf[..n]).unwrap(), Event::AcknowledgeRequired);
+            let n = pair.server.acknowledge(&mut buf).unwrap();
+            assert_eq!(pair.deliver_to_client(&buf[..n]).unwrap(), Event::Connected);
+            pair
+        }
+
+        fn deliver_to_client(&mut self, frame: &[u8]) -> Result<Event> {
+            let mut into = Reassembler::resume(&mut self.client_storage, self.client_rx);
+            let event = self.client.handle(&decode_frame(frame).unwrap().0, &mut into);
+            self.client_rx = into.state();
+            event
+        }
+
+        fn deliver_to_server(&mut self, frame: &[u8]) -> Result<Event> {
+            let mut into = Reassembler::resume(&mut self.server_storage, self.server_rx);
+            let event = self.server.handle(&decode_frame(frame).unwrap().0, &mut into);
+            self.server_rx = into.state();
+            event
+        }
+
+        /// Send `request` up and `answer` back, losing every frame `lose` says to. Silence
+        /// makes the client poll, as a caller with a clock would.
+        fn exchange(&mut self, request: &[u8], answer: &[u8], mut lose: impl FnMut(usize) -> bool) {
+            let mut count = 0usize;
+            let mut lost = || {
+                count += 1;
+                lose(count - 1)
+            };
+            let mut buf = [0u8; 2048];
+            self.client.send(request).unwrap();
+            let mut answering = false;
+            let mut next = Event::SendRequired;
+            for _ in 0..10_000 {
+                // The client's transmission.
+                let mut wire = alloc::vec::Vec::new();
+                if next == Event::SendRequired {
+                    while let Some(n) = self.client.next_frame(request, &mut buf).unwrap() {
+                        wire.push(buf[..n].to_vec());
+                    }
+                } else {
+                    let n = self.client.poll(&mut buf).unwrap();
+                    wire.push(buf[..n].to_vec());
+                }
+                // What the server makes of what arrives.
+                let mut reply = Event::Idle;
+                for frame in wire {
+                    if !lost() {
+                        reply = self.deliver_to_server(&frame).unwrap();
+                    }
+                    if reply == Event::Lsdu {
+                        assert!(!answering, "the request was delivered twice");
+                        let held = self.server_storage[..self.server_rx.len].to_vec();
+                        assert_eq!(held, request);
+                        self.server.send(answer).unwrap();
+                        answering = true;
+                        reply = Event::SendRequired;
+                    }
+                }
+                let mut wire = alloc::vec::Vec::new();
+                if reply == Event::SendRequired {
+                    let message = if answering { answer } else { &[] };
+                    while let Some(n) = self.server.next_frame(message, &mut buf).unwrap() {
+                        wire.push(buf[..n].to_vec());
+                    }
+                } else if reply == Event::PollRequired {
+                    let n = self.server.poll(&mut buf).unwrap();
+                    wire.push(buf[..n].to_vec());
+                }
+                next = Event::Waiting;
+                for frame in wire {
+                    if lost() {
+                        continue;
+                    }
+                    next = self.deliver_to_client(&frame).unwrap();
+                    if next == Event::Lsdu {
+                        assert_eq!(&self.client_storage[..self.client_rx.len], answer);
+                        assert!(self.client.is_settled());
+                        return;
+                    }
+                }
+            }
+            panic!("the exchange never finished");
+        }
+    }
+
+    /// The frames of a link as they stand on the wire, worked out by hand: client SAP 0x10
+    /// (0x21), management logical device (0x03).
+    #[test]
+    fn a_link_opens_and_answers_with_these_bytes() {
+        let mut client = Connection::new(
+            Role::Client,
+            Address::client(0x10).unwrap(),
+            Address::MANAGEMENT_LOGICAL_DEVICE,
+            Parameters::DEFAULT,
+        );
+        let mut out = [0u8; 64];
+        let mut storage = [0u8; 64];
+        let mut into = Reassembler::new(&mut storage);
+        client.connect(&mut out).unwrap();
+        assert_eq!(out[..6], hex!("7E A0 18 03 21 93"));
+
+        let ua = hex!(
+            "7E A0 1E 21 03 73 C3 7A 81 80 12 05 01 80 06 01 80 07 04 00 00 00 01 08 04 00 00 00 01 53 3B 7E"
+        );
+        assert_eq!(client.handle(&decode_frame(&ua).unwrap().0, &mut into).unwrap(), Event::Connected);
+        assert_eq!(client.parameters(), Parameters::DEFAULT);
+
+        client.send(&[0xE6, 0xE6, 0x00, 0xC0]).unwrap();
+        client.next_frame(&[0xE6, 0xE6, 0x00, 0xC0], &mut out).unwrap().unwrap();
+        assert_eq!(out[..6], hex!("7E A0 0D 03 21 10"), "I, N(S) 0, N(R) 0, poll");
+
+        let answer = hex!("7E A0 0E 21 03 30 FD C9 E6 E7 00 01 02 6F 45 7E");
+        assert_eq!(client.handle(&decode_frame(&answer).unwrap().0, &mut into).unwrap(), Event::Lsdu);
+        assert_eq!(client.apdu(into.lsdu()).unwrap(), [1, 2]);
+        assert!(client.is_settled());
+        client.poll(&mut out).unwrap();
+        assert_eq!(out[..6], hex!("7E A0 07 03 21 31"), "RR, N(R) 1, poll");
+    }
+
+    /// At a window of one the peer must confirm each frame before the next goes out.
+    #[test]
+    fn no_more_than_a_window_goes_out_unconfirmed() {
+        for window in 1u32..=7 {
+            let proposed = Parameters { window_tx: window, window_rx: window, ..Parameters::DEFAULT };
+            let mut pair = Pair::open(proposed);
+            let message = [0xAAu8; 128 * 9 + 1];
+            pair.client.send(&message).unwrap();
+            let mut buf = [0u8; 256];
+            let mut polls = alloc::vec::Vec::new();
+            while let Some(n) = pair.client.next_frame(&message, &mut buf).unwrap() {
+                let Control::I { pf, .. } = decode_frame(&buf[..n]).unwrap().0.control else { panic!() };
+                polls.push(pf);
+            }
+            let mut expected = alloc::vec![false; window as usize];
+            expected[window as usize - 1] = true;
+            assert_eq!(polls, expected, "a window of {window}");
+        }
+    }
+
+    #[test]
+    fn long_messages_cross_in_both_directions_at_every_window() {
+        let request: alloc::vec::Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let answer: alloc::vec::Vec<u8> = (0..1500u32).map(|i| (i % 97) as u8).collect();
+        for window in [1, 2, 3, 7] {
+            for size in [1u16, 31, 128, 999, 1000, 1500] {
+                let mut pair = Pair::open(Parameters {
+                    max_info_tx: size,
+                    max_info_rx: size,
+                    window_tx: window,
+                    window_rx: window,
+                });
+                // Twice, so that the counters start the second round somewhere else.
+                pair.exchange(&request, &answer, |_| false);
+                pair.exchange(&answer, &request, |_| false);
+            }
+        }
+    }
+
+    /// Whichever frame is lost, both messages arrive once and whole.
+    #[test]
+    fn a_lost_frame_is_sent_again() {
+        let request: alloc::vec::Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+        let answer: alloc::vec::Vec<u8> = (0..900u32).map(|i| (i % 97) as u8).collect();
+        for window in [1, 3, 7] {
+            for at in 0..30 {
+                let p = Parameters { window_tx: window, window_rx: window, ..Parameters::DEFAULT };
+                Pair::open(p).exchange(&request, &answer, |i| i == at);
+                Pair::open(p).exchange(&request, &answer, |i| i == at || i == at + 1);
+            }
+            // One in five at random, over many patterns.
+            for seed in 1..200u32 {
+                let p = Parameters { window_tx: window, window_rx: window, ..Parameters::DEFAULT };
+                let mut x = seed.wrapping_mul(2_654_435_761);
+                Pair::open(p).exchange(&request, &answer, |_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x % 5 == 0
+                });
+            }
+        }
+    }
+
+    /// A meter still working on its answer confirms the request and says nothing else.
+    #[test]
+    fn a_bare_receive_ready_is_polled_again_a_bounded_number_of_times() {
+        let mut pair = Pair::open(Parameters::DEFAULT);
+        let mut buf = [0u8; 64];
+        pair.client.send(&[1]).unwrap();
+        let n = pair.client.next_frame(&[1], &mut buf).unwrap().unwrap();
+        assert_eq!(pair.deliver_to_server(&buf[..n]).unwrap(), Event::Lsdu);
+        let mut polls = 0;
+        loop {
+            let n = pair.server.poll(&mut buf).unwrap();
+            assert_eq!(pair.deliver_to_client(&buf[..n]).unwrap(), Event::Waiting);
+            match pair.client.poll(&mut buf) {
+                Ok(n) => assert_eq!(pair.deliver_to_server(&buf[..n]).unwrap(), Event::PollRequired),
+                Err(e) => {
+                    assert_eq!(e.kind, ErrorKind::WorkExceeded);
+                    break;
+                }
+            }
+            polls += 1;
+        }
+        assert_eq!(polls, MAX_IDLE_ROUNDS);
+    }
+
+    /// A peer that confirms nothing cannot make the client repeat a frame for ever.
+    #[test]
+    fn a_frame_never_confirmed_is_not_repeated_for_ever() {
+        let mut pair = Pair::open(Parameters::DEFAULT);
+        let mut buf = [0u8; 64];
+        pair.client.send(&[1]).unwrap();
+        let nothing =
+            Frame::control_only(pair.client.local, pair.client.peer, Control::Rr { nr: 0, pf: true });
+        let mut sent = 0;
+        while let Ok(Some(_)) = pair.client.next_frame(&[1], &mut buf) {
+            sent += 1;
+            let mut into = Reassembler::new(&mut pair.client_storage);
+            assert_eq!(pair.client.handle(&nothing, &mut into).unwrap(), Event::SendRequired);
+        }
+        assert_eq!(sent, MAX_IDLE_ROUNDS);
+        assert_eq!(pair.client.next_frame(&[1], &mut buf).unwrap_err().kind, ErrorKind::WorkExceeded);
+    }
+
+    #[test]
+    fn a_peer_that_is_not_ready_is_sent_nothing_until_it_is() {
+        let mut pair = Pair::open(Parameters::DEFAULT);
+        let message = [7u8; 200];
+        let mut buf = [0u8; 256];
+        pair.client.send(&message).unwrap();
+        pair.client.next_frame(&message, &mut buf).unwrap().unwrap();
+        let from_server = |control| Frame::control_only(pair.client.local, pair.client.peer, control);
+        let (pause, resume) =
+            (from_server(Control::Rnr { nr: 1, pf: true }), from_server(Control::Rr { nr: 1, pf: true }));
+        let mut into = Reassembler::new(&mut pair.client_storage);
+        assert_eq!(pair.client.handle(&pause, &mut into).unwrap(), Event::Waiting);
+        assert_eq!(pair.client.next_frame(&message, &mut buf).unwrap(), None);
+        pair.client.poll(&mut buf).unwrap();
+        assert_eq!(pair.client.handle(&resume, &mut into).unwrap(), Event::SendRequired);
+        assert!(pair.client.next_frame(&message, &mut buf).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_repeat_and_a_gap_are_dropped_and_the_missing_frame_is_named() {
+        let mut pair = Pair::open(Parameters::DEFAULT);
+        let mut into = Reassembler::new(&mut pair.server_storage);
+        let (destination, source) = (pair.server.local, pair.server.peer);
+        let segment = |ns| Frame {
+            segmented: true,
+            destination,
+            source,
+            control: Control::I { ns, nr: 0, pf: true },
+            information: &[9, 9],
+        };
+        assert_eq!(pair.server.handle(&segment(0), &mut into).unwrap(), Event::PollRequired);
+        for ns in [0, 5, 2] {
+            assert_eq!(pair.server.handle(&segment(ns), &mut into).unwrap(), Event::PollRequired);
+            assert_eq!(into.len(), 2, "frame {ns} was concatenated");
+        }
+        let mut buf = [0u8; 32];
+        let n = pair.server.poll(&mut buf).unwrap();
+        assert_eq!(decode_frame(&buf[..n]).unwrap().0.control, Control::Rr { nr: 1, pf: true });
+    }
+
+    #[test]
+    fn a_frame_from_another_station_is_ignored() {
+        let mut pair = Pair::open(Parameters::DEFAULT);
+        let mut into = Reassembler::new(&mut pair.client_storage);
+        let foreign = Frame {
+            segmented: false,
+            destination: pair.client.local,
+            source: Address::server(1, 18).unwrap(),
+            control: Control::I { ns: 0, nr: 0, pf: true },
+            information: &[0xE6, 0xE7, 0x00, 0x01],
+        };
+        assert_eq!(pair.client.handle(&foreign, &mut into).unwrap(), Event::Idle);
+        assert!(into.is_empty());
+    }
+
+    #[test]
+    fn a_unit_without_the_peers_llc_header_is_refused() {
+        let pair = Pair::open(Parameters::DEFAULT);
+        assert_eq!(pair.client.apdu(&[0xE6, 0xE7, 0x00, 0xAA]).unwrap(), [0xAA]);
+        assert_eq!(pair.server.apdu(&[0xE6, 0xE6, 0x00, 0xAA]).unwrap(), [0xAA]);
+        assert!(pair.client.apdu(&[1, 2, 3, 0xAA]).is_err());
+        assert!(pair.client.apdu(&LLC_REQUEST).is_err(), "the echo of a request is not an answer");
+        assert!(pair.client.apdu(&[0xE6]).is_err());
+    }
+
+    #[test]
+    fn an_information_frame_left_over_from_before_does_not_stop_the_link_opening() {
+        let (c, s) = (Address::client(0x10).unwrap(), Address::MANAGEMENT_LOGICAL_DEVICE);
+        let mut client = Connection::new(Role::Client, c, s, Parameters::DEFAULT);
+        let mut out = [0u8; 64];
+        let mut storage = [0u8; 64];
+        let mut into = Reassembler::new(&mut storage);
+        client.connect(&mut out).unwrap();
+        let old = hex!("7E A0 0E 21 03 30 FD C9 E6 E7 00 01 02 6F 45 7E");
+        assert_eq!(client.handle(&decode_frame(&old).unwrap().0, &mut into).unwrap(), Event::Idle);
+        assert!(into.is_empty());
+        let ua = Frame::control_only(c, s, Control::Ua);
+        assert_eq!(client.handle(&ua, &mut into).unwrap(), Event::Connected);
+        assert_eq!(client.handle(&ua, &mut into).unwrap(), Event::Idle, "the answer to a repeated SNRM");
+        assert!(client.is_connected());
+    }
+
+    #[test]
+    fn an_address_that_does_not_fit_its_form_is_refused() {
+        assert!(Address::client(0x7F).is_ok());
+        assert_eq!(Address::client(0x90).unwrap_err().kind, ErrorKind::InvalidValue);
+        assert!(Address::server(0x3FFF, 0x3FFF).is_ok());
+        assert!(Address::server(0xFFFF, 1).is_err());
+        assert!(Address::server(1, 0x4000).is_err());
+        // Built past the constructor, it is refused when it is written.
+        let frame = Frame::control_only(Address::Single(0x90), Address::Single(1), Control::Ua);
+        assert!(frame.encode(&mut SliceWriter::new(&mut [0u8; 32])).is_err());
+    }
+
+    #[test]
+    fn a_size_or_a_window_of_zero_is_refused() {
+        assert!(Parameters::decode(&hex!("81 80 03 05 01 00")).is_err());
+        assert!(Parameters::decode(&hex!("81 80 03 08 01 00")).is_err());
+        let zero = Parameters { window_tx: 0, ..Parameters::DEFAULT };
+        assert!(zero.encode(&mut SliceWriter::new(&mut [0u8; 64])).is_err());
+        let huge = Parameters { max_info_tx: u16::MAX, max_info_rx: u16::MAX, window_tx: 99, window_rx: 99 };
+        let agreed = huge.negotiate(huge);
+        assert_eq!((agreed.max_info_tx, agreed.window_tx), (Parameters::MAX_INFO, 7));
+        // And a frame that size does fit.
+        let mut buf = [0u8; 2100];
+        let wide = Address::Quad { upper: 1, lower: 0x3FFF };
+        let frame = Frame {
+            segmented: false,
+            destination: wide,
+            source: wide,
+            control: Control::Ui,
+            information: &[0u8; Parameters::MAX_INFO as usize],
+        };
+        frame.encode(&mut SliceWriter::new(&mut buf)).unwrap();
+    }
+
+    fn framed(info: &[u8]) -> alloc::vec::Vec<u8> {
+        let frame = Frame {
+            segmented: false,
+            destination: Address::Single(0x10),
+            source: Address::Single(1),
+            control: Control::I { ns: 0, nr: 0, pf: true },
+            information: info,
+        };
+        let mut buf = [0u8; 512];
+        let mut w = SliceWriter::new(&mut buf);
+        frame.encode(&mut w).unwrap();
+        w.as_slice().to_vec()
+    }
+
+    fn frames(mut stream: &[u8]) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+        let mut framer = Framer::new();
+        let mut out = alloc::vec::Vec::new();
+        while let Found::Frame { frame, consumed } = framer.next_frame(stream) {
+            out.push(frame.information.to_vec());
+            stream = &stream[consumed..];
+        }
+        out
+    }
+
+    #[test]
+    fn one_flag_may_close_a_frame_and_open_the_next() {
+        let (a, b) = (framed(&[1, 1]), framed(&[2, 2]));
+        let mut shared = a.clone();
+        shared.extend_from_slice(&b[1..]);
+        assert_eq!(frames(&shared), [[1, 1], [2, 2]]);
+        let mut apart = a;
+        apart.extend_from_slice(&[FLAG, FLAG]);
+        apart.extend_from_slice(&b);
+        assert_eq!(frames(&apart), [[1, 1], [2, 2]]);
+    }
+
+    #[test]
+    fn a_damaged_frame_does_not_take_the_next_one_with_it() {
+        let (mut a, b) = (framed(&[1, 1]), framed(&[2, 2]));
+        a[9] ^= 0xFF;
+        a.pop();
+        a.extend_from_slice(&b);
+        assert_eq!(frames(&a), [[2, 2]]);
+    }
+
+    /// A payload may hold bytes that read as a frame. They are data, whether the frame
+    /// around them is still arriving or arrived damaged.
+    #[test]
+    fn a_frame_inside_the_payload_of_another_is_not_a_frame() {
+        let inner = framed(&[0xBA, 0xD0]);
+        let mut payload = inner;
+        payload.extend_from_slice(&[0; 20]);
+        let outer = framed(&payload);
+        for cut in 11..outer.len() {
+            assert_eq!(
+                Framer::new().next_frame(&outer[..cut]),
+                Found::Incomplete { discard: 0 },
+                "cut at {cut}"
+            );
+        }
+        let mut damaged = outer.clone();
+        let last = damaged.len() - 5;
+        damaged[last] ^= 1;
+        assert_eq!(frames(&damaged).len(), 0);
+        assert_eq!(frames(&outer), [payload]);
+    }
+
+    /// What is kept is never more than one frame, whatever arrives.
+    #[test]
+    fn a_stream_of_noise_is_not_held() {
+        let mut framer = Framer::new();
+        let mut held = alloc::vec::Vec::new();
+        for i in 0..200_000u32 {
+            held.push(
+                [0x7E, 0xA7, 0xFF, 0x7E, 0x55, 0xA0][(i.wrapping_mul(2_654_435_761) >> 13) as usize % 6],
+            );
+            if held.len() % 512 == 0 {
+                let Found::Incomplete { discard } = framer.next_frame(&held) else { continue };
+                held.drain(..discard);
+                assert!(held.len() <= 0x7FF + 2);
+            }
+        }
     }
 }

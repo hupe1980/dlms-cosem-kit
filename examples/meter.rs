@@ -1,28 +1,22 @@
-//! A meter simulator over TCP, so something can be pointed at it.
+//! A meter simulator over the TCP wrapper, on the loopback address.
 //!
 //! ```sh
 //! cargo run --example meter                 # then, in another shell:
 //! cargo run --example read
 //! ```
 //!
-//! The simulator binds to loopback and uses the TCP wrapper. Both peers use a public
-//! association by default. Pass `--ciphered` to both for HLS-GMAC and AES-GCM.
-//! An optional positional port selects a different loopback port. Use `0` to let
-//! the OS choose one and run the reader command printed at startup.
-//!
-//! Nothing about associations, keys, access control or segmentation appears in the store
-//! below — all of that is the framework's, which is the point of the `ObjectStore` seam.
+//! Pass `--ciphered` to both for HLS-GMAC and AES-GCM. A number selects another port; `0` lets the
+//! system choose one, and the simulator prints the command for the reader.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use dlms_cosem_kit::acse::AuthMechanism;
 use dlms_cosem_kit::axdr::{Data, DateTime, Unit};
 use dlms_cosem_kit::codec::{Encode, Writer};
-use dlms_cosem_kit::cosem::{AttributeAccess, MethodAccess};
+use dlms_cosem_kit::cosem::{AttributeAccess, CaptureObject, MethodAccess};
 use dlms_cosem_kit::obis::Obis;
 use dlms_cosem_kit::security::{
-    KeyRing, OsRandom, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
+    Authentication, KeyRing, OsRandom, RustCryptoProvider, SecurityPolicy, SecuritySuite, SystemTitle,
 };
 use dlms_cosem_kit::server::{AuditEvent, ObjectStore, Server, ServerConfig, StoreResult};
 use dlms_cosem_kit::transport::wrapper::{DEFAULT_PORT, StreamReassembler, Wpdu};
@@ -44,6 +38,13 @@ const PROFILE: Obis = Obis::new(1, 0, 99, 1, 0, 255);
 /// How many rows the load profile holds. Large enough that the encoded value does not fit
 /// one APDU, so reading it exercises block transfer rather than pretending to.
 const PROFILE_ROWS: u32 = 240;
+/// Seconds between two rows.
+const PROFILE_PERIOD: u32 = 900;
+/// When the first row was captured: 2026-09-04 00:00 UTC.
+const PROFILE_START: i64 = 1_788_480_000;
+/// What each column of the profile holds.
+const PROFILE_COLUMNS: [CaptureObject; 3] =
+    [CaptureObject::clock(), CaptureObject::new(3, ENERGY, 2, 0), CaptureObject::new(3, POWER, 2, 0)];
 
 struct Meter {
     energy_wh: u32,
@@ -76,6 +77,14 @@ impl ObjectStore for Meter {
             (8, CLOCK, 2) => Data::DateTime(self.time).encode(w).map_err(bad),
             (70, BREAKER, 2) => Data::Boolean(self.breaker_closed).encode(w).map_err(bad),
             (7, PROFILE, 2) => self.profile(selective_access, w),
+            (7, PROFILE, 3) => {
+                w.write_bytes(&[0x01, PROFILE_COLUMNS.len() as u8]).map_err(bad)?;
+                PROFILE_COLUMNS.iter().try_for_each(|c| c.encode(w)).map_err(bad)
+            }
+            (7, PROFILE, 4) => Data::DoubleLongUnsigned(PROFILE_PERIOD).encode(w).map_err(bad),
+            // First in, first out, so rows are in the order of the clock.
+            (7, PROFILE, 5) => Data::Enum(1).encode(w).map_err(bad),
+            (7, PROFILE, 6) => CaptureObject::clock().encode(w).map_err(bad),
             _ => Err(DataAccessResult::ObjectUndefined),
         }
     }
@@ -136,8 +145,8 @@ impl ObjectStore for Meter {
 }
 
 impl Meter {
-    /// A load profile: an array of `structure { double-long-unsigned, long-unsigned }`,
-    /// far too large for one APDU — which is what a real one is.
+    /// A load profile: an array of rows with a time and two values, far too large for one
+    /// APDU, as a real one is.
     ///
     /// Selector 2 narrows it by entry position. **Honouring the selector is the store's
     /// job**: the framework carries it here intact but cannot apply it, because only the
@@ -171,7 +180,10 @@ impl Meter {
         w.write_u8(0x01).map_err(bad)?; // array
         w.write_length((to - from) as usize).map_err(bad)?;
         for i in from..to {
-            w.write_bytes(&[0x02, 0x02]).map_err(bad)?; // structure of two
+            let time = DateTime::from_unix_seconds(PROFILE_START + i64::from(i * PROFILE_PERIOD))
+                .ok_or(DataAccessResult::OtherReason)?;
+            w.write_bytes(&[0x02, 0x03]).map_err(bad)?; // structure of three
+            Data::OctetString(&time.to_bytes()).encode(w).map_err(bad)?;
             Data::DoubleLongUnsigned(1_000_000 + i * 17).encode(w).map_err(bad)?;
             Data::LongUnsigned((i * 7 % 1000) as u16).encode(w).map_err(bad)?;
         }
@@ -180,7 +192,7 @@ impl Meter {
 }
 
 /// `N` bounds the largest *value* the store can produce — which is not the PDU size, and
-/// is the limit a load profile runs into. This profile encodes to about two kilobytes.
+/// is the limit a load profile runs into. This profile encodes to about six kilobytes.
 type Simulator = Server<Meter, RustCryptoProvider<OsRandom>, 8192>;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -198,31 +210,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  objects: 1-0:1.8.0, 1-0:2.8.0, 1-0:1.7.0, 0-0:1.0.0, 0-0:96.3.10, 1-0:99.1.0");
     println!("  try:     cargo run --example read -- {addr}{}\n", if ciphered { " --ciphered" } else { "" });
 
+    // One server for the life of the meter. It remembers which counters each client has
+    // spent and which it has spent itself, so one per connection would accept old frames
+    // again and repeat its own nonces.
+    let mut server = simulator(ciphered)?;
     for stream in listener.incoming() {
         let mut stream = stream?;
         println!("── client {}", stream.peer_addr()?);
-        if let Err(e) = serve(&mut stream, ciphered) {
+        if let Err(e) = serve(&mut stream, &mut server) {
             println!("   link closed: {e}");
         }
+        // The engine cannot see a closed socket. Without this the next client would find
+        // the association still open.
+        server.reset();
         println!();
     }
     Ok(())
 }
 
-fn serve(stream: &mut TcpStream, ciphered: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn simulator(ciphered: bool) -> dlms_cosem_kit::Result<Simulator> {
     let policy = if ciphered {
         SecurityPolicy::authenticated_encrypted(SecuritySuite::Suite0)
     } else {
         SecurityPolicy::NONE
     };
-    let mut server: Simulator = Server::new(
+    Server::new(
         ServerConfig {
             system_title: Some(METER_TITLE),
-            mechanism: if ciphered { AuthMechanism::HighGmac } else { AuthMechanism::None },
+            authentication: if ciphered { Authentication::HighGmac } else { Authentication::None },
             security: policy,
             max_pdu_size: 512,
-            // Persisted in a real device. Zero is right exactly once per key.
-            invocation_counter: 0,
             ..Default::default()
         },
         Meter {
@@ -233,10 +250,13 @@ fn serve(stream: &mut TcpStream, ciphered: bool) -> Result<(), Box<dyn std::erro
             breaker_closed: true,
         },
         // Challenges come from the operating system: a predictable one lets a recorded
-        // high-level-security reply authenticate.
-        RustCryptoProvider::os(if ciphered { KeyRing::new(GUEK, GAK) } else { KeyRing::default() }),
-    );
+        // high-level-security reply authenticate. The zero is the last invocation counter
+        // used: right once per key, and restored from flash in a real device.
+        RustCryptoProvider::os(if ciphered { KeyRing::new(GUEK, GAK) } else { KeyRing::default() }, 0),
+    )
+}
 
+fn serve(stream: &mut TcpStream, server: &mut Simulator) -> Result<(), Box<dyn std::error::Error>> {
     // The wrapper may split one APDU across TCP segments and may pack two into one, so
     // the reassembler owns that and the bound is the largest APDU this meter accepts.
     let reassembler = StreamReassembler::new(2048);
@@ -247,10 +267,6 @@ fn serve(stream: &mut TcpStream, ciphered: bool) -> Result<(), Box<dyn std::erro
     loop {
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            // A client that simply drops the connection never sends a release, and a
-            // sans-I/O engine cannot see a closed socket — so the caller has to say so,
-            // or the next client inherits this one's keys and negotiated terms.
-            server.reset();
             return Ok(());
         }
         buffered.extend_from_slice(&chunk[..n]);

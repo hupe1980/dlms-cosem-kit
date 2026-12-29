@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -18,17 +21,14 @@ jobs:
       matrix:
         rust: [stable, "1.85"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ matrix.rust }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --all-features
       - run: cargo test --no-default-features --features std,client,server,hdlc,wrapper,suite0
       - name: the examples run, not only compile
-        # An example that compiles and has not been run since the API moved under it is
-        # documentation that lies. These three need no network; the TCP pair
-        # (`meter`/`read`) is driven against each other below.
         run: |
           set -euo pipefail
           cargo run --all-features --example association
@@ -36,11 +36,7 @@ jobs:
           cargo run --all-features --example p1 < /dev/null
 
       - name: the TCP pair talks to itself
-        # The simulator and the client, over a real socket on the loopback address, both
-        # plain and ciphered. This is the closest thing to an interoperability test the
-        # repository has on its own — it is still this crate on both ends, and it is still
-        # worth running, because it exercises the wrapper framing and the stream
-        # reassembly that the in-process example skips entirely.
+        # Plain and ciphered, over a loopback socket.
         run: |
           set -euo pipefail
           for mode in "" "--ciphered"; do
@@ -55,17 +51,12 @@ jobs:
             wait "$METER" 2>/dev/null || true
           done
 
-      - name: the front-page example compiles at its feature floor
-        # `README.md` is the crate-level documentation and is included unconditionally, so
-        # its example has to compile for every reader rather than only for one who took
-        # the default features. This is the smallest set it needs. The cookbook needs a
-        # larger set and says so in `lib.rs`, which is why it is gated rather than pinned
-        # here: a doctest cannot be conditional on a feature the way a function can.
+      - name: the examples of the API reference compile without the default features
         run: cargo test --doc --no-default-features --features std,client,server,suite0
       - name: every feature stands on its own
         run: |
           set -euo pipefail
-          for f in "" std alloc client server hdlc wrapper p1 suite0 crypto obis-names heapless sn \
+          for f in "" std alloc client server hdlc wrapper p1 suite0 crypto obis-names sn \
                    std,client std,server std,server,suite0 std,client,suite0 \
                    alloc,client,hdlc,suite0 std,hdlc,wrapper alloc,p1 \
                    std,client,sn std,server,sn std,client,server,sn,suite0; do
@@ -74,8 +65,6 @@ jobs:
             echo "::endgroup::"
           done
 
-  # The claim that matters most for firmware: the core builds with no allocator and no
-  # standard library, for two different architectures.
   no_std:
     name: no_std (${{ matrix.target }})
     runs-on: ubuntu-latest
@@ -83,73 +72,65 @@ jobs:
       matrix:
         target: [thumbv7em-none-eabihf, riscv32imac-unknown-none-elf, wasm32-unknown-unknown]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: build without alloc
         run: cargo build --target ${{ matrix.target }} --no-default-features --features client,server,hdlc,wrapper,p1,suite0,sn
       - name: build with alloc
-        run: cargo build --target ${{ matrix.target }} --no-default-features --features alloc,client,server,hdlc,wrapper,p1,suite0,heapless,sn
+        run: cargo build --target ${{ matrix.target }} --no-default-features --features alloc,client,server,hdlc,wrapper,p1,suite0,sn
 
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features
       - name: no panic path reachable from the library
         run: cargo clippy --lib --all-features -- -D clippy::panic -D clippy::unwrap_used -D clippy::expect_used
       - name: audit pass - bounds checking and overflow
-        # Advisory: every site is guarded by a preceding length check, and the panic
-        # scan below is what actually proves it. Reported, not enforced, until the
-        # remaining sites are rewritten to make the guard visible to the lint.
+        # Advisory: the lints cannot see the length checks. The panic scan below decides.
         continue-on-error: true
         run: RUSTFLAGS="--cfg dlms_audit" cargo clippy --lib --all-features
 
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: rustdoc with every feature and no missing item
         run: cargo doc --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings --cfg docsrs
 
-  # A release build for a microcontroller must contain no panic machinery at all: if a
-  # decoder can panic, the formatting code it needs is linked in and shows up here.
+  # If a decoder could panic, the panic code would be linked in and show up here.
   panic_free:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: thumbv7em-none-eabihf
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: scan for panic symbols
-        # The release profile sets `lto = true`, which makes rustc put LLVM *bitcode*
-        # in the rlib rather than machine code — and bitcode still names every panic
-        # path the optimiser has yet to discharge. Scanning that measures nothing, so
-        # LTO is turned off here to get real object code. That also makes the check
-        # strictly harder: the library must be panic-free on its own, without help
-        # from whole-program optimisation across the final link.
+        # LTO off: with it on, the rlib holds bitcode and the scan proves nothing.
         run: |
           set -euo pipefail
           for feats in "client,hdlc,wrapper,suite0" \
                        "client,server,hdlc,wrapper,p1,suite0,obis-names,sn" \
-                       "alloc,client,server,hdlc,wrapper,p1,suite0,heapless,sn"; do
+                       "alloc,client,server,hdlc,wrapper,p1,suite0,sn"; do
             echo "::group::features=[$feats]"
             CARGO_PROFILE_RELEASE_LTO=false cargo build --release \
               --target thumbv7em-none-eabihf --no-default-features --features "$feats"
             lib=$(find target/thumbv7em-none-eabihf/release -name 'libdlms_cosem_kit*.rlib' | head -1)
-            file "$lib" | grep -q 'ar archive' || { echo "::error::$lib is not object code; the scan would prove nothing"; exit 1; }
+            [[ "$(file "$lib")" == *'ar archive'* ]] || { echo "::error::$lib is not object code; the scan would prove nothing"; exit 1; }
             if nm "$lib" 2>/dev/null | grep -E 'core[0-9]+panicking|panic_fmt'; then
               echo "::error::a panic path is reachable from the library with features [$feats]"
               exit 1
@@ -158,15 +139,8 @@ jobs:
             echo "::endgroup::"
           done
 
-      # The scan above builds with `overflow-checks` off, which is the release default —
-      # so it says nothing about arithmetic overflow. That blind spot hid a reachable
-      # panic in the P1 timestamp parser until the fuzzer found it (D49), and the fuzzers
-      # are what cover this class, because cargo-fuzz enables the checks.
-      #
-      # This is a ratchet rather than a gate: the remaining sites are length arithmetic
-      # bounded by buffers the compiler cannot see the bounds of, none of them known to
-      # be reachable. The number may only go down. If a change drives it up, that is a
-      # new unchecked expression and it needs a look.
+      # A ratchet: the scan above builds without overflow checks, so the sites that could
+      # overflow are counted here. The number may only go down.
       - name: arithmetic overflow paths may not increase
         run: |
           set -euo pipefail
@@ -187,38 +161,50 @@ jobs:
           fi
 
   fuzz:
+    name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [data, apdu, acse, hdlc, wrapper, server_session, client_response, notification, gbt, p1]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
       - run: cargo install cargo-fuzz --locked
-      - name: fuzz every decoder briefly
-        # `-timeout=20` bounds one input, `-max_total_time` bounds the campaign. Without
-        # the first, libFuzzer waits its 1200s default before calling a stall a failure,
-        # so a 60s budget can take twenty minutes to fail — which is exactly how the
-        # compact-array work bound (D48) was found. A decoder is microseconds per input;
-        # anything near twenty seconds is a denial of service, not a slow case.
-        run: |
-          for t in data apdu acse hdlc wrapper server_session client_response notification gbt p1; do
-            cargo fuzz run "$t" -- -max_total_time=60 -timeout=20 -rss_limit_mb=4096
-          done
+      # `-timeout=20` bounds one input. A decoder takes microseconds per input, so anything
+      # near twenty seconds is a denial of service, and libFuzzer's default waits 1200 s.
+      - run: cargo fuzz run "${{ matrix.target }}" -- -max_total_time=60 -timeout=20 -rss_limit_mb=4096
+
+  # Advisories, licences, bans and sources (deny.toml), for both lock files.
+  deny:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: [Cargo.toml, fuzz/Cargo.toml]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          arguments: --workspace --all-features --config deny.toml
+          command: check
+          command-arguments: ${{ matrix.manifest == 'Cargo.toml' && 'all' || 'advisories sources' }}
 
   semver:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
-      - uses: obi1kenobi/cargo-semver-checks-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
 
-  # The site's cookbook page renders `site/includes/cookbook.md`, which is the same file
-  # the crate doctests. Building the site here catches a broken internal link or a
-  # template that stopped compiling; the doctest job catches a recipe that stopped
-  # working. Neither can catch the other's failure, so both run.
   site:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: install zola
         run: |
           set -euo pipefail
@@ -226,7 +212,5 @@ jobs:
           curl -sSfL "https://github.com/getzola/zola/releases/download/v${VERSION}/zola-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             | tar xz -C /usr/local/bin zola
       - name: build the documentation site
-        # `internal_level = "error"` in config.toml makes a broken relative link fail the
-        # build: a documentation page that points at a page that is not there reads as a
-        # map and is worse than no page at all.
+        # A broken internal link fails the build (config.toml).
         run: zola --root site build
